@@ -2,6 +2,7 @@ package lyrics
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,6 +82,9 @@ func TestCleanSearchTerm(t *testing.T) {
 		{"Get Lucky (feat. Pharrell Williams) [Radio Edit]", "Get Lucky"},
 		{"Random Access Memories (10th Anniversary Edition)", "Random Access Memories"},
 		{"Veridis Quo - Single", "Veridis Quo"},
+		{"Bohemian Rhapsody - Remastered 2011", "Bohemian Rhapsody"},
+		{"Get Lucky - Radio Edit", "Get Lucky"},
+		{"A-Punk", "A-Punk"},
 		{"Daft Punk", "Daft Punk"},
 	}
 	for _, tc := range cases {
@@ -194,7 +198,7 @@ func TestFetchUsesPositiveAndNegativeCache(t *testing.T) {
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
-		case "/api/search":
+		case "/api/v2/search", "/api/search":
 			if failMode.Load() {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -202,6 +206,8 @@ func TestFetchUsesPositiveAndNegativeCache(t *testing.T) {
 			searchHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
@@ -238,5 +244,216 @@ func TestFetchUsesPositiveAndNegativeCache(t *testing.T) {
 	_, _ = c.Fetch(context.Background(), "ErrArtist", "ErrSong", "", 120*time.Second)
 	if serverErrHits.Load() != 2 {
 		t.Fatalf("5xx error calls = %d, want 2 (never negative-cached)", serverErrHits.Load())
+	}
+}
+
+func TestFetchUsesV2SearchAndGetByID(t *testing.T) {
+	var gotUA string
+	var v1SearchHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		switch r.URL.Path {
+		case "/api/get":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v2/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[
+				{"id":101,"trackName":"SICKO MODE","artistName":"Travis Scott","duration":312,"hasPlainLyrics":true,"hasSyncedLyrics":false},
+				{"id":202,"trackName":"SICKO MODE","artistName":"Travis Scott","duration":312,"hasPlainLyrics":true,"hasSyncedLyrics":true}
+			]`))
+		case "/api/get/202":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":202,"trackName":"SICKO MODE","artistName":"Travis Scott","duration":312,"syncedLyrics":"[00:01.00] Astro, yeah"}`))
+		case "/api/search":
+			v1SearchHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.baseURL = srv.URL
+
+	res, err := c.Fetch(context.Background(), "Travis Scott", "SICKO MODE", "ASTROWORLD (Deluxe)", 312*time.Second)
+	if err != nil {
+		t.Fatalf("Fetch() unexpected error: %v", err)
+	}
+	if v1SearchHits.Load() != 0 {
+		t.Errorf("legacy /api/search called %d times when /api/v2/search succeeded", v1SearchHits.Load())
+	}
+	if !strings.HasPrefix(gotUA, "vibez v") || !strings.Contains(gotUA, "https://github.com/simonepelosi/vibez") {
+		t.Errorf("User-Agent = %q, want identified LRCLIB format", gotUA)
+	}
+	if !res.Synced || len(res.Lines) != 1 || res.Lines[0].Text != "Astro, yeah" {
+		t.Errorf("unexpected result: %+v", res)
+	}
+}
+
+func TestFetchV1SearchFallbackHandlesLargePayload(t *testing.T) {
+	// Simulate LRCLIB v1 /api/search returning >1 MiB because of YAML lyricsfile blobs.
+	bigYAML := strings.Repeat("word ", 260_000) // ~1.3 MiB
+	payload := `[{"trackName":"Rap God","artistName":"Eminem","duration":363,"syncedLyrics":"[00:01.00] Look, I was gonna go easy on you","lyricsfile":"` + bigYAML + `"}]`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/get", "/api/v2/search":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.baseURL = srv.URL
+
+	res, err := c.Fetch(context.Background(), "Eminem", "Rap God", "MMLP2 (Deluxe)", 363*time.Second)
+	if err != nil {
+		t.Fatalf("Fetch() failed on >1 MiB v1 search response: %v", err)
+	}
+	if !res.Synced || len(res.Lines) != 1 || res.Lines[0].Text != "Look, I was gonna go easy on you" {
+		t.Errorf("unexpected result: %+v", res)
+	}
+}
+
+func TestFetchRetriesOn429And503WithRetryAfter(t *testing.T) {
+	var getAttempts, searchHits atomic.Int32
+	var slept []time.Duration
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/get":
+			n := getAttempts.Add(1)
+			if n == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if n == 2 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"trackName":"Stress Relief","artistName":"late night drive home","duration":205,"syncedLyrics":"[00:27.94] I never thought"}`))
+		default:
+			searchHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.baseURL = srv.URL
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+
+	res, err := c.Fetch(context.Background(), "late night drive home", "Stress Relief", "Am I sinking or Am I swimming? - EP", 205*time.Second)
+	if err != nil {
+		t.Fatalf("Fetch() unexpected error after 503/429 retries: %v", err)
+	}
+	if getAttempts.Load() != 3 {
+		t.Errorf("/api/get attempts = %d, want 3", getAttempts.Load())
+	}
+	if searchHits.Load() != 0 {
+		t.Errorf("search endpoints hit %d times during 503/429 retry, want 0", searchHits.Load())
+	}
+	if len(slept) != 2 || slept[0] < time.Second || slept[1] < 2*time.Second {
+		t.Errorf("retry delays = %v, want >=1s then >=2s", slept)
+	}
+	if !res.Synced || len(res.Lines) != 1 || res.Lines[0].Text != "I never thought" {
+		t.Errorf("unexpected result: %+v", res)
+	}
+}
+
+func TestFetchDoesNotFallbackOrMaskTransientErrors(t *testing.T) {
+	t.Run("no search fallback on /api/get 500 or long Retry-After", func(t *testing.T) {
+		var searchHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/get" {
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			searchHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		c := NewClient()
+		c.baseURL = srv.URL
+		c.sleep = func(_ context.Context, _ time.Duration) error { return nil }
+
+		_, err := c.Fetch(context.Background(), "Artist", "Track", "Album", 200*time.Second)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected non-ErrNotFound error, got %v", err)
+		}
+		if searchHits.Load() != 0 {
+			t.Errorf("search hit %d times after 429 on /api/get, want 0", searchHits.Load())
+		}
+	})
+
+	t.Run("search 500 after /api/get 404 is not masked as ErrNotFound or negative-cached", func(t *testing.T) {
+		var v2Hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/get":
+				w.WriteHeader(http.StatusNotFound)
+			case "/api/v2/search":
+				v2Hits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient()
+		c.baseURL = srv.URL
+
+		_, err := c.Fetch(context.Background(), "Artist", "Track", "Album", 200*time.Second)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected transient 500 error (not ErrNotFound), got %v", err)
+		}
+		_, _ = c.Fetch(context.Background(), "Artist", "Track", "Album", 200*time.Second)
+		if v2Hits.Load() != 2 {
+			t.Errorf("v2 search hits = %d, want 2 (transient search error must not be negative-cached)", v2Hits.Load())
+		}
+	})
+}
+
+func TestFetchOmitsOutOfRangeDuration(t *testing.T) {
+	var seenDurations []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/get" {
+			seenDurations = append(seenDurations, r.URL.Query().Get("duration"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"trackName":"Long Set","artistName":"DJ","plainLyrics":"hello"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.baseURL = srv.URL
+
+	if _, err := c.Fetch(context.Background(), "DJ", "Long Set", "", 2*time.Hour); err != nil {
+		t.Fatalf("Fetch(>3600s) failed: %v", err)
+	}
+	if _, err := c.Fetch(context.Background(), "DJ", "Short Clip", "", 200*time.Millisecond); err != nil {
+		t.Fatalf("Fetch(<1s) failed: %v", err)
+	}
+	if len(seenDurations) != 2 || seenDurations[0] != "" || seenDurations[1] != "" {
+		t.Errorf("duration query params = %q, want both omitted for out-of-range durations", seenDurations)
 	}
 }

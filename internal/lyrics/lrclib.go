@@ -4,10 +4,12 @@ package lyrics
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,16 +19,29 @@ import (
 	"time"
 
 	"github.com/simone-vibes/vibez/internal/provider"
+	"github.com/simone-vibes/vibez/internal/version"
 )
 
 const (
-	// maxLyricsResponseBytes bounds how much of an LRCLIB response body is read (1 MiB).
+	// maxLyricsResponseBytes bounds single-record and v2 search responses (1 MiB).
 	maxLyricsResponseBytes = 1 << 20
+	// maxSearchResponseBytes bounds legacy /api/search responses, which include
+	// full YAML lyricsfile payloads for up to 20 candidates (4 MiB).
+	maxSearchResponseBytes = 4 << 20
 	maxLyricsCacheEntries  = 64
 	lyricsNegCacheTTL      = 5 * time.Minute
+	maxRateLimitRetries    = 2
+	maxRetryAfterDelay     = 5 * time.Second
+	defaultRetryAfterDelay = 1 * time.Second
+	minLRCLIBDurationSec   = 1
+	maxLRCLIBDurationSec   = 3600
 )
 
-var errLyricsNotFound = errors.New("lyrics not found")
+// ErrNotFound reports that LRCLIB has no lyrics matching the requested track.
+// Callers can distinguish genuine misses from transient HTTP/network errors.
+var ErrNotFound = errors.New("lyrics not found")
+
+var errV2SearchUnavailable = errors.New("lrclib v2 search unavailable")
 
 // Word is a single timed word or syllable span within an enhanced LRC line.
 type Word struct {
@@ -61,6 +76,7 @@ type lyricsCacheEntry struct {
 type Client struct {
 	http    *http.Client
 	baseURL string
+	sleep   func(context.Context, time.Duration) error // nil uses sleepWithContext; overridden in tests
 
 	mu         sync.Mutex
 	cache      map[string]lyricsCacheEntry
@@ -82,6 +98,120 @@ func NewClient() *Client {
 		},
 		baseURL: defaultBaseURL,
 		cache:   make(map[string]lyricsCacheEntry, maxLyricsCacheEntries),
+	}
+}
+
+func userAgent() string {
+	v := strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
+	if v == "" {
+		v = "dev"
+	}
+	return fmt.Sprintf("vibez v%s (https://github.com/simonepelosi/vibez)", v)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// retryAfterDelay parses an HTTP Retry-After header (seconds or HTTP-date).
+// Returns ok=false when the server asks to wait longer than maxRetryAfterDelay.
+func retryAfterDelay(hdr string) (time.Duration, bool) {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "" {
+		return defaultRetryAfterDelay, true
+	}
+	if sec, err := strconv.Atoi(hdr); err == nil {
+		if sec <= 0 {
+			return defaultRetryAfterDelay, true
+		}
+		d := time.Duration(sec) * time.Second
+		if d > maxRetryAfterDelay {
+			return 0, false
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(hdr); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return defaultRetryAfterDelay, true
+		}
+		if d > maxRetryAfterDelay {
+			return 0, false
+		}
+		return d, true
+	}
+	return defaultRetryAfterDelay, true
+}
+
+// addRetryJitter adds up to 30% positive jitter to base, per LRCLIB's
+// rate-limiting guidance, so throttled clients do not retry in lockstep.
+func addRetryJitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	jitter := (base * 30 * time.Duration(b[0])) / (100 * 255)
+	return base + jitter
+}
+
+func (c *Client) waitRetry(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	return sleepWithContext(ctx, d)
+}
+
+// doRequest performs an HTTP GET against LRCLIB with the required User-Agent
+// and bounded retries on 429 Too Many Requests and 503 Server Overloaded.
+func (c *Client) doRequest(ctx context.Context, rawURL string) (*http.Response, error) {
+	ua := userAgent()
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil) //nolint:gosec // G107: URL is constructed from a validated base with safe query params
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", ua)
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+			return resp, nil
+		}
+
+		status := resp.StatusCode
+		retryAfter := resp.Header.Get("Retry-After")
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+
+		if attempt >= maxRateLimitRetries {
+			return nil, fmt.Errorf("lrclib: status %d", status)
+		}
+		delay, ok := retryAfterDelay(retryAfter)
+		if !ok {
+			return nil, fmt.Errorf("lrclib: status %d (retry-after exceeded cap)", status)
+		}
+		delay = addRetryJitter(delay)
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) <= delay {
+			return nil, fmt.Errorf("lrclib: status %d", status)
+		}
+		if err := c.waitRetry(ctx, delay); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -110,7 +240,7 @@ func (c *Client) cacheGet(key string, now time.Time) (*Result, error, bool) {
 	}
 	c.touchCacheKeyLocked(key)
 	if entry.notFound {
-		return nil, errLyricsNotFound, true
+		return nil, ErrNotFound, true
 	}
 	return entry.result, nil, true
 }
@@ -197,6 +327,7 @@ func (c *Client) validatedBaseURL() (string, error) {
 }
 
 type lrclibTrack struct {
+	ID           int64   `json:"id"`
 	TrackName    string  `json:"trackName"`
 	ArtistName   string  `json:"artistName"`
 	AlbumName    string  `json:"albumName"`
@@ -206,11 +337,24 @@ type lrclibTrack struct {
 	Instrumental bool    `json:"instrumental"`
 }
 
+// lrclibSearchSummary matches the lightweight metadata objects returned by
+// GET /api/v2/search (no lyrics text or Lyricsfile YAML payloads).
+type lrclibSearchSummary struct {
+	ID              int64   `json:"id"`
+	TrackName       string  `json:"trackName"`
+	ArtistName      string  `json:"artistName"`
+	AlbumName       string  `json:"albumName"`
+	Duration        float64 `json:"duration"`
+	Instrumental    bool    `json:"instrumental"`
+	HasPlainLyrics  bool    `json:"hasPlainLyrics"`
+	HasSyncedLyrics bool    `json:"hasSyncedLyrics"`
+}
+
 // Fetch retrieves lyrics for a track. It prefers synced (LRC) lyrics and
 // falls back to plain lyrics when timing data is unavailable. When an exact
-// lookup against /api/get fails (e.g. due to Apple Music "(Deluxe Edition)" or
-// "(feat. ...)" suffixes), it falls back to /api/search with normalized names.
-// duration is used as a search hint; pass 0 if unknown.
+// lookup against /api/get returns not found (e.g. due to Apple Music
+// "(Deluxe Edition)" or "(feat. ...)" suffixes), it falls back to search with
+// normalized names. duration is used as a search hint; pass 0 if unknown.
 func (c *Client) Fetch(ctx context.Context, artist, title, album string, duration time.Duration) (*Result, error) {
 	key := lyricsCacheKey(artist, title, album, duration)
 	if res, err, ok := c.cacheGet(key, time.Now()); ok {
@@ -222,16 +366,23 @@ func (c *Client) Fetch(ctx context.Context, artist, title, album string, duratio
 		c.cachePut(key, res, false, time.Now())
 		return res, nil
 	}
-	// Fall back to /api/search when exact match is not found.
+	if !errors.Is(err, ErrNotFound) {
+		// Transient HTTP/rate-limit/network failure: do not fire extra search
+		// requests or negative-cache the miss.
+		return nil, err
+	}
+
+	// Fall back to search when exact match is not found.
 	searchRes, searchErr := c.fetchSearch(ctx, artist, title, duration)
 	if searchErr == nil {
 		c.cachePut(key, searchRes, false, time.Now())
 		return searchRes, nil
 	}
-	if errors.Is(err, errLyricsNotFound) && errors.Is(searchErr, errLyricsNotFound) {
+	if errors.Is(searchErr, ErrNotFound) {
 		c.cachePut(key, nil, true, time.Now())
+		return nil, ErrNotFound
 	}
-	return nil, err
+	return nil, searchErr
 }
 
 func (c *Client) base() string {
@@ -256,18 +407,12 @@ func (c *Client) fetchExact(ctx context.Context, artist, title, album string, du
 	if album != "" {
 		q.Set("album_name", album)
 	}
-	if duration > 0 {
-		q.Set("duration", strconv.FormatFloat(duration.Seconds(), 'f', 0, 64))
+	if sec := int64(math.Round(duration.Seconds())); sec >= minLRCLIBDurationSec && sec <= maxLRCLIBDurationSec {
+		q.Set("duration", strconv.FormatInt(sec, 10))
 	}
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) //nolint:gosec // G107: URL is constructed from a parsed constant base with safe query params
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "vibez")
-
-	resp, err := c.http.Do(req)
+	resp, err := c.doRequest(ctx, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +420,7 @@ func (c *Client) fetchExact(ctx context.Context, artist, title, album string, du
 
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, errLyricsNotFound
+		return nil, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -289,13 +434,108 @@ func (c *Client) fetchExact(ctx context.Context, artist, title, album string, du
 	return buildResult(data)
 }
 
+func (c *Client) fetchByID(ctx context.Context, id int64) (*Result, error) {
+	base, err := c.validatedBaseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := base + "/api/get/" + strconv.FormatInt(id, 10)
+	resp, err := c.doRequest(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("lrclib get/%d: status %d", id, resp.StatusCode)
+	}
+
+	var data lrclibTrack
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxLyricsResponseBytes)).Decode(&data); err != nil {
+		return nil, err
+	}
+	return buildResult(data)
+}
+
+func buildSearchQuery(cleanedArtist, cleanedTitle string) url.Values {
+	q := url.Values{}
+	if cleanedTitle != "" {
+		q.Set("track_name", cleanedTitle)
+		if cleanedArtist != "" {
+			q.Set("artist_name", cleanedArtist)
+		}
+	} else if cleanedArtist != "" {
+		// LRCLIB requires either track_name or q to be present.
+		q.Set("q", cleanedArtist)
+	}
+	return q
+}
+
 func (c *Client) fetchSearch(ctx context.Context, artist, title string, duration time.Duration) (*Result, error) {
 	cleanedTitle := cleanSearchTerm(title)
 	cleanedArtist := cleanSearchTerm(artist)
 	if cleanedTitle == "" && cleanedArtist == "" {
-		return nil, errLyricsNotFound
+		return nil, ErrNotFound
 	}
 
+	// Prefer lightweight /api/v2/search + /api/get/{id} to avoid downloading up
+	// to 20 full YAML lyricsfile payloads (which can exceed 1 MiB on v1).
+	res, err := c.fetchSearchV2(ctx, cleanedArtist, cleanedTitle, duration)
+	if !errors.Is(err, errV2SearchUnavailable) {
+		return res, err
+	}
+	return c.fetchSearchV1(ctx, cleanedArtist, cleanedTitle, duration)
+}
+
+func (c *Client) fetchSearchV2(ctx context.Context, cleanedArtist, cleanedTitle string, duration time.Duration) (*Result, error) {
+	base, err := c.validatedBaseURL()
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(base + "/api/v2/search")
+	if err != nil {
+		return nil, err
+	}
+	u.RawQuery = buildSearchQuery(cleanedArtist, cleanedTitle).Encode()
+
+	resp, err := c.doRequest(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound ||
+		resp.StatusCode == http.StatusMethodNotAllowed ||
+		resp.StatusCode == http.StatusNotImplemented {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, errV2SearchUnavailable
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("lrclib v2 search: status %d", resp.StatusCode)
+	}
+
+	var summaries []lrclibSearchSummary
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxLyricsResponseBytes)).Decode(&summaries); err != nil {
+		return nil, err
+	}
+	if len(summaries) == 0 {
+		return nil, ErrNotFound
+	}
+
+	best := pickBestSummary(summaries, duration)
+	if best == nil {
+		return nil, ErrNotFound
+	}
+	return c.fetchByID(ctx, best.ID)
+}
+
+func (c *Client) fetchSearchV1(ctx context.Context, cleanedArtist, cleanedTitle string, duration time.Duration) (*Result, error) {
 	base, err := c.validatedBaseURL()
 	if err != nil {
 		return nil, err
@@ -304,22 +544,9 @@ func (c *Client) fetchSearch(ctx context.Context, artist, title string, duration
 	if err != nil {
 		return nil, err
 	}
-	q := u.Query()
-	if cleanedTrack := cleanedTitle; cleanedTrack != "" {
-		q.Set("track_name", cleanedTrack)
-	}
-	if cleanedArtist != "" {
-		q.Set("artist_name", cleanedArtist)
-	}
-	u.RawQuery = q.Encode()
+	u.RawQuery = buildSearchQuery(cleanedArtist, cleanedTitle).Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) //nolint:gosec // G107: URL is constructed from a parsed constant base with safe query params
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "vibez")
-
-	resp, err := c.http.Do(req)
+	resp, err := c.doRequest(ctx, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -331,18 +558,71 @@ func (c *Client) fetchSearch(ctx context.Context, artist, title string, duration
 	}
 
 	var candidates []lrclibTrack
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxLyricsResponseBytes)).Decode(&candidates); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSearchResponseBytes)).Decode(&candidates); err != nil {
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		return nil, errLyricsNotFound
+		return nil, ErrNotFound
 	}
 
 	best := pickBestCandidate(candidates, duration)
 	if best == nil {
-		return nil, errLyricsNotFound
+		return nil, ErrNotFound
 	}
 	return buildResult(*best)
+}
+
+func scoreCandidate(targetSec, candDur float64, synced, plain, instrumental bool) (int, bool) {
+	if !instrumental && !synced && !plain {
+		return 0, false
+	}
+	score := 0
+	if targetSec > 0 && candDur > 0 {
+		diff := candDur - targetSec
+		if diff < 0 {
+			diff = -diff
+		}
+		switch {
+		case diff <= 2:
+			score += 40
+		case diff <= 5:
+			score += 25
+		case diff <= 15:
+			score += 10
+		default:
+			return 0, false // reject candidates whose duration differs by >15s
+		}
+	} else {
+		score += 10
+	}
+	if synced {
+		score += 20
+	} else if plain || instrumental {
+		score += 5
+	}
+	return score, true
+}
+
+func pickBestSummary(candidates []lrclibSearchSummary, targetDur time.Duration) *lrclibSearchSummary {
+	targetSec := targetDur.Seconds()
+	var best *lrclibSearchSummary
+	bestScore := -1
+
+	for i := range candidates {
+		cand := &candidates[i]
+		if cand.ID <= 0 {
+			continue
+		}
+		score, ok := scoreCandidate(targetSec, cand.Duration, cand.HasSyncedLyrics, cand.HasPlainLyrics, cand.Instrumental)
+		if !ok {
+			continue
+		}
+		if score > bestScore {
+			bestScore = score
+			best = cand
+		}
+	}
+	return best
 }
 
 // pickBestCandidate selects the best matching track from a list of LRCLIB
@@ -355,32 +635,9 @@ func pickBestCandidate(candidates []lrclibTrack, targetDur time.Duration) *lrcli
 
 	for i := range candidates {
 		cand := &candidates[i]
-		if !cand.Instrumental && cand.SyncedLyrics == "" && cand.PlainLyrics == "" {
+		score, ok := scoreCandidate(targetSec, cand.Duration, cand.SyncedLyrics != "", cand.PlainLyrics != "", cand.Instrumental)
+		if !ok {
 			continue
-		}
-		score := 0
-		if targetSec > 0 && cand.Duration > 0 {
-			diff := cand.Duration - targetSec
-			if diff < 0 {
-				diff = -diff
-			}
-			switch {
-			case diff <= 2:
-				score += 40
-			case diff <= 5:
-				score += 25
-			case diff <= 15:
-				score += 10
-			default:
-				continue // reject candidates whose duration differs by >15s
-			}
-		} else {
-			score += 10
-		}
-		if cand.SyncedLyrics != "" {
-			score += 20
-		} else if cand.PlainLyrics != "" || cand.Instrumental {
-			score += 5
 		}
 		if score > bestScore {
 			bestScore = score
@@ -410,12 +667,12 @@ func buildResult(data lrclibTrack) (*Result, error) {
 		return &Result{Lines: lines, Plain: provider.CleanLines(data.PlainLyrics)}, nil
 	}
 
-	return nil, fmt.Errorf("no lyrics available")
+	return nil, ErrNotFound
 }
 
 // cleanSearchTerm strips parenthetical/bracketed metadata suffixes commonly
-// added by Apple Music (e.g. "(feat. ...)", "[Remastered 2021]", "- Single")
-// so LRCLIB's /api/search can match the canonical song title.
+// added by Apple Music (e.g. "(feat. ...)", "[Remastered 2021]", "- Single",
+// "- Remastered 2011") so LRCLIB search can match the canonical song title.
 func cleanSearchTerm(s string) string {
 	s = strings.TrimSpace(s)
 	for _, pair := range [][2]string{{"(", ")"}, {"[", "]"}} {
@@ -431,8 +688,14 @@ func cleanSearchTerm(s string) string {
 			s = strings.TrimSpace(s[:start] + " " + s[start+end+len(pair[1]):])
 		}
 	}
-	for _, suffix := range []string{" - Single", " - EP"} {
+	for _, suffix := range []string{" - Single", " - EP", " - Radio Edit"} {
 		if idx := strings.Index(strings.ToLower(s), strings.ToLower(suffix)); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	if idx := strings.LastIndex(s, " - "); idx > 0 {
+		tail := strings.ToLower(s[idx+3:])
+		if strings.Contains(tail, "remaster") {
 			s = strings.TrimSpace(s[:idx])
 		}
 	}

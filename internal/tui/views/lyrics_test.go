@@ -1,6 +1,7 @@
 package views
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,20 @@ func TestLyricsModel_BinarySearchAndViewCache(t *testing.T) {
 	m.SetPosition(11 * time.Second)
 	if m.currentIdx != 2 || m.activeWords != 1 || !m.viewDirty {
 		t.Fatalf("after backward seek 11s: idx=%d words=%d dirty=%v", m.currentIdx, m.activeWords, m.viewDirty)
+	}
+}
+
+func TestLyricsModel_NotFoundVsTransientError(t *testing.T) {
+	m := NewLyrics()
+	m.SetSize(60, 10)
+
+	m.SetLyrics(nil, lyrics.ErrNotFound)
+	if view := m.View(); !strings.Contains(view, "You cannot sing this song :(") {
+		t.Errorf("ErrNotFound view = %q, want 'You cannot sing this song :('", view)
+	}
+
+	m.SetLyrics(nil, errors.New("lrclib: status 503"))
+	if view := m.View(); !strings.Contains(view, "temporarily unavailable") {
+		t.Errorf("transient error view = %q, want retry hint", view)
 	}
 }
