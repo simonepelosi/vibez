@@ -1035,7 +1035,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.trackID == m.lastLyricsTrackID {
 			m.lyricsP.m.SetLyrics(msg.result, msg.err)
 			if msg.err != nil {
-				m.appendLog(fmt.Sprintf("[lyrics] not found: %v", msg.err))
+				if !errors.Is(msg.err, lyrics.ErrNotFound) {
+					// Transient failure (rate limit, 503, timeout): allow
+					// reopening the lyrics panel to retry automatically.
+					m.lastLyricsTrackID = ""
+					m.appendLog(fmt.Sprintf("[lyrics] fetch error: %v", msg.err))
+				} else {
+					m.appendLog(fmt.Sprintf("[lyrics] not found: %v", msg.err))
+				}
 			} else {
 				m.lyricsP.m.SetPosition(m.playerState.Position)
 				m.appendLog("[lyrics] loaded")
@@ -2472,7 +2479,7 @@ func (m *Model) fetchLyricsCmd(t *provider.Track) tea.Cmd {
 		if client == nil {
 			return lyricsResultMsg{trackID: trackID, err: errors.New("no lyrics client"), authGen: authGen}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		res, err := client.Fetch(ctx, artist, title, album, dur)
 		return lyricsResultMsg{trackID: trackID, result: res, err: err, authGen: authGen}

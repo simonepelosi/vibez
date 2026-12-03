@@ -24,6 +24,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/simone-vibes/vibez/internal/config"
+	"github.com/simone-vibes/vibez/internal/lyrics"
 	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/provider"
 	"github.com/simone-vibes/vibez/internal/tui/art"
@@ -6128,5 +6129,50 @@ func TestHybridStatusHeaderAndRescanCommand(t *testing.T) {
 	}
 	if len(noDirRescan.debugLog) == 0 || !strings.Contains(noDirRescan.debugLog[len(noDirRescan.debugLog)-1], "music_dir is not set") {
 		t.Fatalf("noDir rescan did not record debug log: %+v", noDirRescan.debugLog)
+	}
+}
+
+func TestLyricsResult_TransientErrorAllowsRetryOnReopen(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	tr := provider.Track{ID: "track-289", Title: "Stress Relief", Artist: "late night drive home"}
+	m.playerState.Track = &tr
+	lyricsIdx := slices.IndexFunc(m.panels, func(cv ContentView) bool { return cv == m.lyricsP })
+	if lyricsIdx < 0 {
+		t.Fatal("lyrics panel not registered")
+	}
+
+	// Open lyrics panel -> sets lastLyricsTrackID and starts fetch.
+	if cmd := m.activatePanel(lyricsIdx); cmd == nil {
+		t.Fatal("expected fetch command on first lyrics open")
+	}
+	if m.lastLyricsTrackID != "track-289" {
+		t.Fatalf("lastLyricsTrackID = %q, want track-289", m.lastLyricsTrackID)
+	}
+
+	// Transient 503 error must clear lastLyricsTrackID so reopening retries.
+	_, _ = m.Update(lyricsResultMsg{
+		trackID: "track-289",
+		err:     errors.New("lrclib: status 503"),
+		authGen: m.authGen,
+	})
+	if m.lastLyricsTrackID != "" {
+		t.Fatalf("lastLyricsTrackID after transient error = %q, want empty", m.lastLyricsTrackID)
+	}
+	if cmd := m.activatePanel(lyricsIdx); cmd == nil {
+		t.Fatal("expected retry fetch command after reopening lyrics following transient error")
+	}
+
+	// Genuine ErrNotFound keeps lastLyricsTrackID set so reopening does not re-fetch.
+	_, _ = m.Update(lyricsResultMsg{
+		trackID: "track-289",
+		err:     lyrics.ErrNotFound,
+		authGen: m.authGen,
+	})
+	if m.lastLyricsTrackID != "track-289" {
+		t.Fatalf("lastLyricsTrackID after ErrNotFound = %q, want track-289", m.lastLyricsTrackID)
+	}
+	if cmd := m.activatePanel(lyricsIdx); cmd != nil {
+		t.Fatal("expected nil command when reopening lyrics after genuine ErrNotFound")
 	}
 }

@@ -1,6 +1,7 @@
 package views
 
 import (
+	"errors"
 	"image/color"
 	"sort"
 	"strings"
@@ -23,19 +24,20 @@ type LyricsSeekMsg struct {
 // Call SetLoading when a fetch starts, SetLyrics when it completes, and
 // SetPosition on every player-state update so the current line is highlighted.
 type LyricsModel struct {
-	lines       []lyrics.Line
-	synced      bool
-	sorted      bool
-	loading     bool
-	errMsg      string
-	pos         time.Duration
-	currentIdx  int  // index of the currently active line (-1 = none)
-	activeWords int  // number of highlighted words on active line
-	cursor      int  // index of the user-selected line (-1 = none)
-	follow      bool // true when viewport/cursor follows playback automatically
-	scroll      int  // index of the top visible line
-	width       int
-	height      int
+	lines        []lyrics.Line
+	synced       bool
+	sorted       bool
+	loading      bool
+	errMsg       string
+	transientErr bool
+	pos          time.Duration
+	currentIdx   int  // index of the currently active line (-1 = none)
+	activeWords  int  // number of highlighted words on active line
+	cursor       int  // index of the user-selected line (-1 = none)
+	follow       bool // true when viewport/cursor follows playback automatically
+	scroll       int  // index of the top visible line
+	width        int
+	height       int
 
 	viewDirty          bool
 	cachedView         string
@@ -87,6 +89,7 @@ func (l *LyricsModel) resetState(loading bool) {
 	l.synced = false
 	l.sorted = false
 	l.errMsg = ""
+	l.transientErr = false
 	l.pos = 0
 	l.currentIdx = -1
 	l.activeWords = 0
@@ -102,6 +105,7 @@ func (l *LyricsModel) SetLyrics(res *lyrics.Result, err error) {
 	l.loading = false
 	if err != nil {
 		l.errMsg = provider.Clean(err.Error())
+		l.transientErr = !errors.Is(err, lyrics.ErrNotFound)
 		l.lines = nil
 		l.sorted = false
 		l.invalidateView()
@@ -111,6 +115,7 @@ func (l *LyricsModel) SetLyrics(res *lyrics.Result, err error) {
 	l.synced = res.Synced
 	l.sorted = linesAreSorted(res.Lines)
 	l.errMsg = ""
+	l.transientErr = false
 	l.pos = 0
 	l.currentIdx = -1
 	l.activeWords = 0
@@ -346,7 +351,11 @@ func (l *LyricsModel) View() string {
 	case l.loading:
 		rendered = "\n" + muted.Render("fetching lyrics…")
 	case l.errMsg != "":
-		rendered = "\n" + muted.Render("You cannot sing this song :(")
+		if l.transientErr {
+			rendered = "\n" + muted.Render("lyrics temporarily unavailable — reopen (y) to retry")
+		} else {
+			rendered = "\n" + muted.Render("You cannot sing this song :(")
+		}
 	case len(l.lines) == 0:
 		rendered = "\n" + muted.Render("no lyrics found")
 	default:
