@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.6] — 2026-12-03
+
+### Fixed
+- **Linux release binaries requiring `x86-64-v3` (AVX2) and `GLIBC_2.38` since `v2.0.7` (#291)** — pins the Linux release and dev-build runners to `ubuntu-24.04` with explicit `GOAMD64=v1` / `-march=x86-64` flags and adds a post-build ELF `.note.gnu.property` guard (`scripts/check-linux-isa.sh`), restoring compatibility on pre-Haswell x86-64 CPUs (e.g. ThinkPad X220/T420) as well as Debian 12 and Ubuntu 22.04 (fixes #290, thanks to `@gescoach935` for the hardware clue and `@ianswope` for verifying release assets).
+- **Lyrics randomly failing to load on some songs (#292)** — switches LRCLIB search fallback to the lightweight `/api/v2/search` + `/api/get/{id}` flow (with a 4 MiB legacy `/api/search` fallback) so large YAML `lyricsfile` payloads no longer truncate at 1 MiB, prefers `hasWordSync` candidates on duration ties, identifies `vibez` in `User-Agent`, honors `429`/`503` `Retry-After` headers without firing extra search requests on transient failures, and distinguishes genuine `ErrNotFound` from temporary errors in the TUI so reopening the lyrics panel (`y`) retries automatically (fixes #289, thanks to `@amir7912k` for reporting and `@ianswope` for live API verification and `hasWordSync` feedback).
+
 ## [2.3.5] — 2026-11-27
 
 ### Fixed
