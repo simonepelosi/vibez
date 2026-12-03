@@ -68,7 +68,10 @@ jobs:
   release:
     name: release
     needs: darwin
-    runs-on: ubuntu-latest
+    # Pin ubuntu-24.04: ubuntu-latest (26.04) enables the amd64v3 APT variant,
+    # whose CRT/libgcc objects stamp x86-64-v3 (AVX2) onto CGO binaries and
+    # bump required glibc symbols to GLIBC_2.38, breaking older x86_64 CPUs.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
