@@ -21,11 +21,18 @@ builds:
       - -X 'github.com/simone-vibes/vibez/internal/lastfm.apiSecret={{ .Env.LASTFM_API_SECRET }}'
     env:
       - CGO_ENABLED=1
+      - CGO_CFLAGS=-g -O2 -march=x86-64
+      - CGO_CXXFLAGS=-g -O2 -march=x86-64
       - GOTOOLCHAIN=local
+    hooks:
+      post:
+        - sh scripts/check-linux-isa.sh "{{ .Path }}"
     goos:
       - linux
     goarch:
       - amd64
+    goamd64:
+      - v1
       # linux/arm64 is not published here yet: this CGO/GStreamer build needs
       # an aarch64 toolchain (CC=aarch64-linux-gnu-gcc + arm64 GStreamer) or a
       # native arm64 runner. Until then arm64 users build from source with

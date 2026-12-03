@@ -84,7 +84,10 @@ jobs:
   build-linux-windows:
     name: build-linux-windows
     needs: setup
-    runs-on: ubuntu-latest
+    # Pin ubuntu-24.04: ubuntu-latest (26.04) enables the amd64v3 APT variant,
+    # whose CRT/libgcc objects stamp x86-64-v3 (AVX2) onto CGO binaries and
+    # bump required glibc symbols to GLIBC_2.38, breaking older x86_64 CPUs.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout PR head
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -117,11 +120,15 @@ jobs:
           VIBEZ_TOKEN_URL: ${{ vars.VIBEZ_TOKEN_URL }}
           VIBEZ_CLIENT_KEY: ${{ secrets.VIBEZ_CLIENT_KEY }}
           CGO_ENABLED: "1"
+          GOAMD64: "v1"
+          CGO_CFLAGS: "-g -O2 -march=x86-64"
+          CGO_CXXFLAGS: "-g -O2 -march=x86-64"
           GOTOOLCHAIN: local
         run: |
           go build -mod=readonly -o vibez-linux-amd64 \
             -ldflags "-s -w -X 'github.com/simone-vibes/vibez/internal/version.Version=${BUILD_VERSION}' -X 'github.com/simone-vibes/vibez/internal/auth.tokenURL=${VIBEZ_TOKEN_URL}' -X 'github.com/simone-vibes/vibez/internal/auth.clientKey=${VIBEZ_CLIENT_KEY}'" \
             .
+          sh scripts/check-linux-isa.sh vibez-linux-amd64
 
       - name: Build (windows/amd64)
         env:
