@@ -457,3 +457,23 @@ func TestFetchOmitsOutOfRangeDuration(t *testing.T) {
 		t.Errorf("duration query params = %q, want both omitted for out-of-range durations", seenDurations)
 	}
 }
+
+func TestPickBestSummary_PrefersWordSyncWithinDurationTier(t *testing.T) {
+	// Equal duration tier: word-synced candidate wins over line-only synced.
+	best := pickBestSummary([]lrclibSearchSummary{
+		{ID: 1, Duration: 205, HasSyncedLyrics: true, HasWordSync: false},
+		{ID: 2, Duration: 205, HasSyncedLyrics: true, HasWordSync: true},
+	}, 205*time.Second)
+	if best == nil || best.ID != 2 {
+		t.Fatalf("pickBestSummary(equal duration) = %+v, want ID 2 (hasWordSync)", best)
+	}
+
+	// Closer duration tier still wins over word-sync bonus.
+	best = pickBestSummary([]lrclibSearchSummary{
+		{ID: 10, Duration: 205, HasSyncedLyrics: true, HasWordSync: false},
+		{ID: 11, Duration: 209, HasSyncedLyrics: true, HasWordSync: true},
+	}, 205*time.Second)
+	if best == nil || best.ID != 10 {
+		t.Fatalf("pickBestSummary(closer duration) = %+v, want ID 10", best)
+	}
+}

@@ -335,6 +335,7 @@ type lrclibTrack struct {
 	SyncedLyrics string  `json:"syncedLyrics"`
 	PlainLyrics  string  `json:"plainLyrics"`
 	Instrumental bool    `json:"instrumental"`
+	HasWordSync  bool    `json:"hasWordSync"`
 }
 
 // lrclibSearchSummary matches the lightweight metadata objects returned by
@@ -346,6 +347,7 @@ type lrclibSearchSummary struct {
 	AlbumName       string  `json:"albumName"`
 	Duration        float64 `json:"duration"`
 	Instrumental    bool    `json:"instrumental"`
+	HasWordSync     bool    `json:"hasWordSync"`
 	HasPlainLyrics  bool    `json:"hasPlainLyrics"`
 	HasSyncedLyrics bool    `json:"hasSyncedLyrics"`
 }
@@ -572,7 +574,7 @@ func (c *Client) fetchSearchV1(ctx context.Context, cleanedArtist, cleanedTitle 
 	return buildResult(*best)
 }
 
-func scoreCandidate(targetSec, candDur float64, synced, plain, instrumental bool) (int, bool) {
+func scoreCandidate(targetSec, candDur float64, synced, wordSync, plain, instrumental bool) (int, bool) {
 	if !instrumental && !synced && !plain {
 		return 0, false
 	}
@@ -597,6 +599,9 @@ func scoreCandidate(targetSec, candDur float64, synced, plain, instrumental bool
 	}
 	if synced {
 		score += 20
+		if wordSync {
+			score += 5
+		}
 	} else if plain || instrumental {
 		score += 5
 	}
@@ -613,7 +618,7 @@ func pickBestSummary(candidates []lrclibSearchSummary, targetDur time.Duration) 
 		if cand.ID <= 0 {
 			continue
 		}
-		score, ok := scoreCandidate(targetSec, cand.Duration, cand.HasSyncedLyrics, cand.HasPlainLyrics, cand.Instrumental)
+		score, ok := scoreCandidate(targetSec, cand.Duration, cand.HasSyncedLyrics, cand.HasWordSync, cand.HasPlainLyrics, cand.Instrumental)
 		if !ok {
 			continue
 		}
@@ -635,7 +640,7 @@ func pickBestCandidate(candidates []lrclibTrack, targetDur time.Duration) *lrcli
 
 	for i := range candidates {
 		cand := &candidates[i]
-		score, ok := scoreCandidate(targetSec, cand.Duration, cand.SyncedLyrics != "", cand.PlainLyrics != "", cand.Instrumental)
+		score, ok := scoreCandidate(targetSec, cand.Duration, cand.SyncedLyrics != "", cand.HasWordSync, cand.PlainLyrics != "", cand.Instrumental)
 		if !ok {
 			continue
 		}
