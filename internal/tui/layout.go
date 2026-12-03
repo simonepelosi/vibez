@@ -1978,6 +1978,17 @@ func (m *Model) playQueueFrom(idx int) tea.Cmd {
 
 // ── Mouse handling ────────────────────────────────────────────────────────────
 
+// focusClickGrace is how long after regaining focus a left click is treated
+// as the click that focused the window rather than a click on the UI (#264).
+// Terminals differ on whether focus-in arrives before or after the press.
+const focusClickGrace = 150 * time.Millisecond
+
+// isFocusClick reports whether a left click is the one that focused the
+// terminal window: it arrived while blurred, or just after regaining focus.
+func (m *Model) isFocusClick() bool {
+	return m.blurred || (!m.focusedAt.IsZero() && time.Since(m.focusedAt) < focusClickGrace)
+}
+
 func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	if m.width <= 0 || m.height <= 0 || m.introStep != introDone {
 		return nil
@@ -1988,6 +1999,11 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		return m.handleMouseWheel(ev.Mouse())
 	case tea.MouseClickMsg:
 		if ev.Button != tea.MouseLeft {
+			return nil
+		}
+		if m.isFocusClick() {
+			m.blurred = false
+			m.focusedAt = time.Time{}
 			return nil
 		}
 		return m.handleMouseClick(ev.Mouse())

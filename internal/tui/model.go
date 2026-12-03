@@ -390,6 +390,12 @@ type Model struct {
 	eqP         *eqPanel
 	aboutP      *aboutPanel
 
+	// Terminal focus (#264). blurred is set by tea.BlurMsg and cleared by
+	// tea.FocusMsg; focusedAt records the last FocusMsg. Terminals that do
+	// not report focus never send either, so both stay zero.
+	blurred   bool
+	focusedAt time.Time
+
 	// Lyrics
 	lyricsClient      *lyrics.Client
 	lastLyricsTrackID string // ID of the track for which lyrics were last fetched
@@ -1613,6 +1619,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		cmd := m.handlePaste(msg.Content)
 		cmds = append(cmds, cmd)
+
+	case tea.BlurMsg:
+		m.blurred = true
+
+	case tea.FocusMsg:
+		m.blurred = false
+		m.focusedAt = time.Now()
 
 	case tea.MouseMsg:
 		cmd := m.handleMouse(msg)
@@ -4033,6 +4046,7 @@ func (m *Model) View() tea.View {
 		v := tea.NewView("")
 		v.AltScreen = true
 		v.MouseMode = tea.MouseModeCellMotion
+		v.ReportFocus = true
 		return v
 	}
 	var content string
@@ -4047,6 +4061,7 @@ func (m *Model) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.ReportFocus = true
 	return v
 }
 
