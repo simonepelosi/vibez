@@ -391,10 +391,13 @@ type Model struct {
 	aboutP      *aboutPanel
 
 	// Terminal focus (#264). blurred is set by tea.BlurMsg and cleared by
-	// tea.FocusMsg; focusedAt records the last FocusMsg. Terminals that do
-	// not report focus never send either, so both stay zero.
-	blurred   bool
-	focusedAt time.Time
+	// tea.FocusMsg; focusedAt records the last FocusMsg. suppressNextFocus is
+	// set when the focusing click arrived before its FocusMsg, so that late
+	// FocusMsg does not open a second grace window. Terminals that do not
+	// report focus never send either message, so all three stay zero.
+	blurred           bool
+	focusedAt         time.Time
+	suppressNextFocus bool
 
 	// Lyrics
 	lyricsClient      *lyrics.Client
@@ -1610,21 +1613,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case tea.PasteMsg:
+		m.clearFocusClick()
 		cmd := m.handlePaste(msg.Content)
 		cmds = append(cmds, cmd)
 
 	case tea.BlurMsg:
 		m.blurred = true
+		m.focusedAt = time.Time{}
+		m.suppressNextFocus = false
 
 	case tea.FocusMsg:
 		m.blurred = false
-		m.focusedAt = time.Now()
+		if m.suppressNextFocus {
+			m.suppressNextFocus = false
+		} else {
+			m.focusedAt = time.Now()
+		}
 
 	case tea.MouseMsg:
 		cmd := m.handleMouse(msg)
 		cmds = append(cmds, cmd)
 
 	case tea.KeyPressMsg:
+		m.clearFocusClick()
 		cmd := m.handleKey(msg)
 		cmds = append(cmds, cmd)
 

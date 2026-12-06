@@ -1989,6 +1989,15 @@ func (m *Model) isFocusClick() bool {
 	return m.blurred || (!m.focusedAt.IsZero() && time.Since(m.focusedAt) < focusClickGrace)
 }
 
+// clearFocusClick forgets any pending focusing click. Keys and pastes call it:
+// input proves the window is focused even if a FocusMsg went missing, so the
+// next click must act.
+func (m *Model) clearFocusClick() {
+	m.blurred = false
+	m.focusedAt = time.Time{}
+	m.suppressNextFocus = false
+}
+
 func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	if m.width <= 0 || m.height <= 0 || m.introStep != introDone {
 		return nil
@@ -2002,8 +2011,11 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 		if m.isFocusClick() {
-			m.blurred = false
-			m.focusedAt = time.Time{}
+			// A click while blurred came before its FocusMsg; that FocusMsg
+			// is still on its way and must not arm the grace window again.
+			wasBlurred := m.blurred
+			m.clearFocusClick()
+			m.suppressNextFocus = wasBlurred
 			return nil
 		}
 		return m.handleMouseClick(ev.Mouse())

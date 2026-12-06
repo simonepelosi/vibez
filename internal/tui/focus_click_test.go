@@ -96,3 +96,54 @@ func TestMouse_WheelWhileBlurredStillScrolls(t *testing.T) {
 		t.Fatal("wheel event cleared blurred")
 	}
 }
+
+func TestMouse_LateFocusMsgDoesNotDropSecondClick(t *testing.T) {
+	// Some terminals deliver the focusing click before FocusMsg. That late
+	// FocusMsg belongs to the same focus change and must not open a second
+	// grace window that swallows the user's next click.
+	m := newModernTestModel(t, newMockPlayer(), 140, 36)
+	x := searchTabX(t, m)
+
+	m.Update(tea.BlurMsg{})
+	sendMouse(t, m, tea.MouseClickMsg{X: x, Y: 0, Button: tea.MouseLeft})
+	if m.mode == modeSearch {
+		t.Fatal("focusing click while blurred entered modeSearch")
+	}
+	m.Update(tea.FocusMsg{})
+	sendMouse(t, m, tea.MouseClickMsg{X: x, Y: 0, Button: tea.MouseLeft})
+	if m.mode != modeSearch {
+		t.Fatalf("click after late FocusMsg did not enter modeSearch (mode=%v)", m.mode)
+	}
+
+	// The next real focus change arms the grace window as usual.
+	m.mode = modeNormal
+	m.Update(tea.BlurMsg{})
+	m.Update(tea.FocusMsg{})
+	if m.focusedAt.IsZero() {
+		t.Fatal("FocusMsg after a new BlurMsg did not arm the grace window")
+	}
+}
+
+func TestMouse_InputClearsPendingFocusClick(t *testing.T) {
+	// If a FocusMsg goes missing, typing or pasting proves the window is
+	// focused, so the next click must act.
+	for name, input := range map[string]tea.Msg{
+		"key":   tea.KeyPressMsg{Code: tea.KeyRight},
+		"paste": tea.PasteMsg{Content: "x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newModernTestModel(t, newMockPlayer(), 140, 36)
+			x := searchTabX(t, m)
+
+			m.Update(tea.BlurMsg{})
+			m.Update(input)
+			if m.blurred || !m.focusedAt.IsZero() || m.suppressNextFocus {
+				t.Fatalf("%s left focus-click state set", name)
+			}
+			sendMouse(t, m, tea.MouseClickMsg{X: x, Y: 0, Button: tea.MouseLeft})
+			if m.mode != modeSearch {
+				t.Fatalf("click after %s did not enter modeSearch (mode=%v)", name, m.mode)
+			}
+		})
+	}
+}
