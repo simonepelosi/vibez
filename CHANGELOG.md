@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.7] — 2026-12-07
+
+### Fixed
+- **Click that focuses the terminal window also activating the UI element under the cursor (#294)** — enables terminal focus reporting (`View.ReportFocus`) and tracks `tea.FocusMsg` / `tea.BlurMsg`, so `handleMouse` drops a left click that arrives while the terminal is blurred or within 150 ms of regaining focus (wheel and keys are untouched, and terminals that don't report focus keep the previous behavior). A click dropped before its trailing `FocusMsg` no longer opens a second grace window that would swallow the next click, and keys/pastes clear any pending focus-click state if a `FocusMsg` goes missing (fixes #264, thanks to `@squirrelchew` for the report and for testing on GNOME Terminal, and `@ianswope` for the fix).
+
 ## [2.3.6] — 2026-12-03
 
 ### Fixed
