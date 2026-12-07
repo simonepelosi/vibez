@@ -390,6 +390,15 @@ type Model struct {
 	eqP         *eqPanel
 	aboutP      *aboutPanel
 
+	// Terminal focus (#264). blurred is set by tea.BlurMsg and cleared by
+	// tea.FocusMsg; focusedAt records the last FocusMsg. suppressNextFocus is
+	// set when the focusing click arrived before its FocusMsg, so that late
+	// FocusMsg does not open a second grace window. Terminals that do not
+	// report focus never send either message, so all three stay zero.
+	blurred           bool
+	focusedAt         time.Time
+	suppressNextFocus bool
+
 	// Lyrics
 	lyricsClient      *lyrics.Client
 	lastLyricsTrackID string // ID of the track for which lyrics were last fetched
@@ -1611,14 +1620,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case tea.PasteMsg:
+		m.clearFocusClick()
 		cmd := m.handlePaste(msg.Content)
 		cmds = append(cmds, cmd)
+
+	case tea.BlurMsg:
+		m.blurred = true
+		m.focusedAt = time.Time{}
+		m.suppressNextFocus = false
+
+	case tea.FocusMsg:
+		m.blurred = false
+		if m.suppressNextFocus {
+			m.suppressNextFocus = false
+		} else {
+			m.focusedAt = time.Now()
+		}
 
 	case tea.MouseMsg:
 		cmd := m.handleMouse(msg)
 		cmds = append(cmds, cmd)
 
 	case tea.KeyPressMsg:
+		m.clearFocusClick()
 		cmd := m.handleKey(msg)
 		cmds = append(cmds, cmd)
 
@@ -4033,6 +4057,7 @@ func (m *Model) View() tea.View {
 		v := tea.NewView("")
 		v.AltScreen = true
 		v.MouseMode = tea.MouseModeCellMotion
+		v.ReportFocus = true
 		return v
 	}
 	var content string
@@ -4047,6 +4072,7 @@ func (m *Model) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.ReportFocus = true
 	return v
 }
 
