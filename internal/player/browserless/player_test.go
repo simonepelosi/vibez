@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1694,5 +1695,107 @@ func TestHandleStreamFail_StagedPrefetchClearsNextURIAndPrevents10sSkip(t *testi
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for fresh PlayURI after failed staged STREAM_START")
+	}
+}
+
+func shuffleQueue(n int) []provider.Track {
+	q := make([]provider.Track, n)
+	for i := range q {
+		q[i] = provider.Track{ID: fmt.Sprintf("t%d", i)}
+	}
+	return q
+}
+
+func TestShuffle_PlaysEveryTrackOnceThenEnds(t *testing.T) {
+	p := &Player{queue: shuffleQueue(6)}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+
+	seen := map[int]bool{0: true}
+	for range 5 {
+		p.mu.Lock()
+		i, _, ok := p.nextCandidateLocked()
+		again, _, _ := p.nextCandidateLocked()
+		p.mu.Unlock()
+		if !ok {
+			t.Fatalf("shuffle ended after %d tracks, want 6", len(seen))
+		}
+		if again != i {
+			t.Fatalf("repeated nextCandidate changed its pick: %d then %d", i, again)
+		}
+		if seen[i] {
+			t.Fatalf("index %d picked twice in one pass (played %v)", i, seen)
+		}
+		seen[i] = true
+		p.idx = i
+	}
+	p.mu.Lock()
+	_, _, ok := p.nextCandidateLocked()
+	p.mu.Unlock()
+	if ok {
+		t.Error("nextCandidate after every track played with repeat off: ok = true, want false")
+	}
+}
+
+func TestShuffle_RepeatAllStartsNewPassWithoutReplayingCurrent(t *testing.T) {
+	p := &Player{queue: shuffleQueue(3)}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+	p.state.RepeatMode = player.RepeatModeAll
+
+	for pass := range 20 {
+		p.mu.Lock()
+		i, _, ok := p.nextCandidateLocked()
+		p.mu.Unlock()
+		if !ok {
+			t.Fatalf("step %d: repeat-all shuffle ended", pass)
+		}
+		if i == p.idx {
+			t.Fatalf("step %d: picked the current track %d again", pass, i)
+		}
+		p.idx = i
+	}
+}
+
+func TestShuffle_RemovedPickIsReplaced(t *testing.T) {
+	p := &Player{queue: shuffleQueue(4)}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+
+	p.mu.Lock()
+	_, picked, _ := p.nextCandidateLocked()
+	p.mu.Unlock()
+	for i, tr := range p.Queue() {
+		if tr.ID == picked.ID {
+			_ = p.RemoveFromQueue(i)
+			break
+		}
+	}
+	p.mu.Lock()
+	_, next, ok := p.nextCandidateLocked()
+	p.mu.Unlock()
+	if !ok || next.ID == picked.ID || next.ID == "t0" {
+		t.Errorf("after removing pick %q: next = (%q, %v), want another unplayed track", picked.ID, next.ID, ok)
+	}
+}
+
+func TestShuffle_NextStopsAtEndOfPass(t *testing.T) {
+	sink := &spySink{}
+	p := &Player{sink: sink, queue: shuffleQueue(2)}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+	p.curStreamURL = "http://127.0.0.1/stream/a"
+
+	p.mu.Lock()
+	i, _, _ := p.nextCandidateLocked()
+	p.idx = i
+	p.mu.Unlock()
+
+	if err := p.Next(); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := p.GetState()
+	if st.Playing || !p.ended {
+		t.Errorf("Next after the whole pass with repeat off: Playing=%v ended=%v, want stopped", st.Playing, p.ended)
 	}
 }
