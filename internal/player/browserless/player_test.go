@@ -1799,3 +1799,97 @@ func TestShuffle_NextStopsAtEndOfPass(t *testing.T) {
 		t.Errorf("Next after the whole pass with repeat off: Playing=%v ended=%v, want stopped", st.Playing, p.ended)
 	}
 }
+
+// shuffleToLastTrack plays a 3-track repeat-all shuffle pass up to its last
+// unplayed track, then lets prefetch pick the track that opens the next pass.
+func shuffleToLastTrack(t *testing.T) (*Player, provider.Track) {
+	t.Helper()
+	p := &Player{queue: shuffleQueue(3)}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+	p.state.RepeatMode = player.RepeatModeAll
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for range 2 {
+		i, _, ok := p.nextCandidateLocked()
+		if !ok {
+			t.Fatal("pass ended early")
+		}
+		p.idx = i
+	}
+	_, wrap, ok := p.nextCandidateLocked()
+	if !ok {
+		t.Fatal("repeat-all did not pick a track for the next pass")
+	}
+	return p, wrap
+}
+
+func TestShuffle_RepeatOffOnLastTrackEndsPass(t *testing.T) {
+	for range 50 {
+		p, _ := shuffleToLastTrack(t)
+		p.mu.Lock()
+		p.state.RepeatMode = player.RepeatModeOff
+		i, _, ok := p.nextCandidateLocked()
+		p.mu.Unlock()
+		if ok {
+			t.Fatalf("repeat turned off on the last track: next = %d, want end of playback", i)
+		}
+	}
+}
+
+func TestShuffle_RemovingNewPassPickDoesNotReplayCurrent(t *testing.T) {
+	for range 50 {
+		p, wrap := shuffleToLastTrack(t)
+		p.mu.RLock()
+		cur := p.queue[p.idx].ID
+		p.mu.RUnlock()
+		for i, tr := range p.Queue() {
+			if tr.ID == wrap.ID {
+				_ = p.RemoveFromQueue(i)
+				break
+			}
+		}
+		p.mu.Lock()
+		_, next, ok := p.nextCandidateLocked()
+		p.mu.Unlock()
+		if !ok || next.ID == cur || next.ID == wrap.ID {
+			t.Fatalf("after removing pick %q on %q: next = (%q, %v), want the other track", wrap.ID, cur, next.ID, ok)
+		}
+	}
+}
+
+func TestShuffle_NewPassStartsOnceItsFirstTrackPlays(t *testing.T) {
+	p, wrap := shuffleToLastTrack(t)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, tr := range p.queue {
+		if tr.ID == wrap.ID {
+			p.idx = i
+		}
+	}
+	seen := map[string]bool{wrap.ID: true}
+	for range 2 {
+		i, tr, ok := p.nextCandidateLocked()
+		if !ok || seen[tr.ID] {
+			t.Fatalf("second pass: next = (%q, %v) after %v, want an unplayed track", tr.ID, ok, seen)
+		}
+		seen[tr.ID] = true
+		p.idx = i
+	}
+}
+
+func TestShuffle_RepeatAllWithOnlyDuplicateIDsKeepsPlaying(t *testing.T) {
+	p := &Player{queue: []provider.Track{{ID: "a"}, {ID: "a"}}}
+	p.state.Playing = true
+	p.state.ShuffleMode = true
+	p.state.RepeatMode = player.RepeatModeAll
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for step := range 6 {
+		i, _, ok := p.nextCandidateLocked()
+		if !ok || i == p.idx {
+			t.Fatalf("step %d: next = (%d, %v) from %d, want the other entry", step, i, ok, p.idx)
+		}
+		p.idx = i
+	}
+}

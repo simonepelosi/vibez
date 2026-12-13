@@ -100,6 +100,7 @@ type Player struct {
 	shufflePlayed      map[string]bool          // track IDs already played in this shuffle pass
 	shuffleCurID       string                   // track ID last marked played by shuffleNextLocked
 	shuffleNextID      string                   // track ID picked to play next under shuffle
+	shuffleNewPass     bool                     // shuffleNextID opens a new repeat-all pass
 	sessionExpiredOnce sync.Once
 	doneCh             chan struct{}
 	pollWakeCh         chan struct{}
@@ -511,7 +512,9 @@ func (p *Player) nextCandidateLocked() (int, provider.Track, bool) {
 // track under shuffle: a random track not yet played in this pass. Once every
 // track has played, repeat-all starts a new pass and repeat-off ends playback.
 // The pick is kept until it plays, so prefetch and Next agree on it. Tracks
-// are keyed by ID, which survives queue edits. Requires p.mu held for writing.
+// are keyed by ID, which survives queue edits. A new pass only takes effect
+// when playback reaches its first track, so changing repeat or the queue
+// before then still sees the finished pass. Requires p.mu held for writing.
 func (p *Player) shuffleNextLocked() (int, bool) {
 	if p.shufflePlayed == nil {
 		p.shufflePlayed = make(map[string]bool)
@@ -522,43 +525,75 @@ func (p *Player) shuffleNextLocked() (int, bool) {
 	}
 	if cur != p.shuffleCurID {
 		p.shuffleCurID = cur
+		if p.shuffleNewPass {
+			clear(p.shufflePlayed)
+			p.shuffleNewPass = false
+			p.shuffleNextID = ""
+		}
 		if cur != "" {
 			p.shufflePlayed[cur] = true
 		}
 	}
-	if p.shuffleNextID != "" {
-		for i, t := range p.queue {
-			if t.ID == p.shuffleNextID && !p.shufflePlayed[t.ID] {
-				return i, true
-			}
-		}
+	if p.shuffleNewPass && p.state.RepeatMode != player.RepeatModeAll {
+		p.shuffleNewPass = false
 		p.shuffleNextID = ""
 	}
-	var unplayed []int
+	if p.shuffleNextID != "" {
+		if i, ok := p.shuffleIndexLocked(p.shuffleNextID); ok && (p.shuffleNewPass || !p.shufflePlayed[p.shuffleNextID]) {
+			return i, true
+		}
+		p.shuffleNextID = ""
+		p.shuffleNewPass = false
+	}
+	var candidates []int
 	for i, t := range p.queue {
 		if !p.shufflePlayed[t.ID] {
-			unplayed = append(unplayed, i)
+			candidates = append(candidates, i)
 		}
 	}
-	if len(unplayed) == 0 {
+	if len(candidates) == 0 {
 		if p.state.RepeatMode != player.RepeatModeAll {
 			return 0, false
 		}
-		// New pass. The current track counts as unplayed in it, but it
-		// does not play again straight away.
-		clear(p.shufflePlayed)
+		// Every track has played: the next pick opens a new pass. It
+		// avoids the current track, and falls back to another position
+		// when every entry shares the current track's ID.
 		for i, t := range p.queue {
 			if t.ID != cur {
-				unplayed = append(unplayed, i)
+				candidates = append(candidates, i)
 			}
 		}
-		if len(unplayed) == 0 {
+		if len(candidates) == 0 {
+			for i := range p.queue {
+				if i != p.idx {
+					candidates = append(candidates, i)
+				}
+			}
+		}
+		if len(candidates) == 0 {
 			return 0, false
 		}
+		p.shuffleNewPass = true
 	}
-	nextIdx := unplayed[rand.Intn(len(unplayed))] //nolint:gosec // G404: weak random is sufficient for music shuffle
+	nextIdx := candidates[rand.Intn(len(candidates))] //nolint:gosec // G404: weak random is sufficient for music shuffle
 	p.shuffleNextID = p.queue[nextIdx].ID
 	return nextIdx, true
+}
+
+// shuffleIndexLocked returns the queue index of the track with the given ID,
+// preferring one other than the current position. Requires p.mu held.
+func (p *Player) shuffleIndexLocked(id string) (int, bool) {
+	found := -1
+	for i, t := range p.queue {
+		if t.ID != id {
+			continue
+		}
+		if i != p.idx {
+			return i, true
+		}
+		found = i
+	}
+	return found, found >= 0
 }
 
 // resetShuffleLocked starts a new shuffle pass. Requires p.mu held for writing.
@@ -566,6 +601,7 @@ func (p *Player) resetShuffleLocked() {
 	clear(p.shufflePlayed)
 	p.shuffleCurID = ""
 	p.shuffleNextID = ""
+	p.shuffleNewPass = false
 }
 
 func (p *Player) handleStreamStart(uri string) {
