@@ -1451,7 +1451,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.FromTop && msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) {
 			msg.Tracks, msg.IDs = m.shuffleFirst(msg.Tracks, msg.IDs)
 			if len(msg.Tracks) > 0 {
-				msg.Track = &msg.Tracks[0]
+				first := msg.Tracks[0]
+				msg.Track = &first
 			}
 		}
 		if msg.Track != nil {
