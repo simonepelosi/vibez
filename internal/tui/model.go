@@ -1122,7 +1122,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.stopRadio()
 			}
-			m.queueTracks = msg.tracks
+			tracks := msg.tracks
+			if msg.item.Kind != "station" {
+				tracks, ids = m.shuffleFirst(tracks, ids)
+			}
+			m.queueTracks = tracks
 			m.queueIDs = ids
 			m.queue.SetTracks(m.queueTracks)
 			m.appendLog(fmt.Sprintf("[feed] playing %q (%d tracks)", msg.item.Title, len(ids)))
@@ -1410,7 +1414,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ids[i] = views.PlaybackID(t)
 		}
 		if msg.play {
-			m.queueTracks = msg.tracks
+			m.queueTracks, ids = m.shuffleFirst(msg.tracks, ids)
 			m.queueIDs = ids
 			m.queue.SetTracks(m.queueTracks)
 			m.appendLog(fmt.Sprintf("[search] playing %q (%d tracks)", msg.label, len(ids)))
@@ -1444,6 +1448,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.playerCmd(func(p player.Player) error { return p.AppendQueue(msg.IDs) })
 
 	case views.PlayTracksMsg:
+		if msg.FromTop && msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) {
+			msg.Tracks, msg.IDs = m.shuffleFirst(msg.Tracks, msg.IDs)
+			if len(msg.Tracks) > 0 {
+				msg.Track = &msg.Tracks[0]
+			}
+		}
 		if msg.Track != nil {
 			m.playerState.Track = msg.Track
 			m.applyTrackPalette(msg.Track)
@@ -3980,6 +3990,25 @@ func (m *Model) playerCmd(fn func(player.Player) error) tea.Cmd {
 		}
 		return nil
 	}
+}
+
+// shuffleFirst returns a collection about to play with a random track moved to
+// the front when shuffle is on, so it doesn't always open on its first track.
+// The player shuffles the rest. The inputs are not modified.
+func (m *Model) shuffleFirst(tracks []provider.Track, ids []string) ([]provider.Track, []string) {
+	if !m.playerState.ShuffleMode || len(ids) < 2 || len(tracks) != len(ids) {
+		return tracks, ids
+	}
+	i := rand.Intn(len(ids)) //nolint:gosec // G404: weak random is sufficient for music shuffle
+	return moveToFront(tracks, i), moveToFront(ids, i)
+}
+
+// moveToFront returns a copy of s with s[i] first and the rest in order.
+func moveToFront[T any](s []T, i int) []T {
+	out := make([]T, 0, len(s))
+	out = append(out, s[i])
+	out = append(out, s[:i]...)
+	return append(out, s[i+1:]...)
 }
 
 func (m *Model) playNextCmd(label string, tracks []provider.Track, ids []string) tea.Cmd {
