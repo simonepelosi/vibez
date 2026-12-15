@@ -1895,6 +1895,75 @@ func (a *AppleProvider) resolveCatalogSongID(ctx context.Context, libraryID stri
 	return resolved, nil
 }
 
+// equivalentDurationSlack is how far a replacement song's length may drift
+// from the library copy before it counts as a different recording.
+const equivalentDurationSlack = 5 * time.Second
+
+// EquivalentCatalogSongID finds the current catalog song for a catalog ID
+// Apple has withdrawn. When a release is re-issued its songs get new IDs, but
+// library entries keep the old ones, which then fail playback as unavailable
+// (#297). want is the library copy's length: Apple can map an extended mix and
+// the single to the same equivalent, so a candidate whose length differs by
+// more than equivalentDurationSlack is not accepted. When want is unknown (a
+// track queued by ID alone), the length of library song libraryID is used.
+func (a *AppleProvider) EquivalentCatalogSongID(ctx context.Context, libraryID, catalogID string, want time.Duration) (string, error) {
+	if err := validateResourceID(catalogID); err != nil {
+		return "", err
+	}
+	if want <= 0 {
+		d, err := a.librarySongDuration(ctx, libraryID)
+		if err != nil {
+			return "", err
+		}
+		want = d
+	}
+	sf, err := a.storefront(ctx)
+	if err != nil {
+		return "", err
+	}
+	ep := fmt.Sprintf("/catalog/%s/songs?filter[equivalents]=%s", sf, url.QueryEscape(catalogID))
+	req, err := a.newRequest(ctx, http.MethodGet, ep)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Data []songResource `json:"data"`
+	}
+	if err := a.do(req, &resp); err != nil {
+		return "", err
+	}
+	for _, s := range resp.Data {
+		if s.ID == catalogID || validateResourceID(s.ID) != nil {
+			continue
+		}
+		diff := time.Duration(s.Attributes.DurationMs)*time.Millisecond - want
+		if diff < -equivalentDurationSlack || diff > equivalentDurationSlack {
+			continue
+		}
+		return s.ID, nil
+	}
+	return "", fmt.Errorf("no current catalog song matches %q", provider.Clean(catalogID))
+}
+
+// librarySongDuration returns the length of library song libraryID.
+func (a *AppleProvider) librarySongDuration(ctx context.Context, libraryID string) (time.Duration, error) {
+	if err := validateResourceID(libraryID); err != nil {
+		return 0, err
+	}
+	req, err := a.newRequest(ctx, http.MethodGet, "/me/library/songs/"+url.PathEscape(libraryID))
+	if err != nil {
+		return 0, err
+	}
+	var resp stationTracksResponse // { data: [songResource] }
+	if err := a.do(req, &resp); err != nil {
+		return 0, err
+	}
+	if len(resp.Data) == 0 || resp.Data[0].Attributes.DurationMs <= 0 {
+		return 0, fmt.Errorf("library song %q has no length", provider.Clean(libraryID))
+	}
+	return time.Duration(resp.Data[0].Attributes.DurationMs) * time.Millisecond, nil
+}
+
 // stationNextTracksPage fetches one batch (~2 tracks) of upcoming tracks for the
 // station ID (e.g. "ra.<catalogID>" or "ra.u-..."). Each POST advances the station.
 func (a *AppleProvider) stationNextTracksPage(ctx context.Context, stationID string) ([]provider.Track, error) {

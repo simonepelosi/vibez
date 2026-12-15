@@ -2106,3 +2106,48 @@ func TestGetRecommendationsWithWarnings_LogsPersonalStationFailure(t *testing.T)
 		t.Fatalf("warnings = %v, want personal station fallback error warning", warnings)
 	}
 }
+
+// A re-issued release gets new song IDs; the replacement is the equivalent
+// whose length matches the library copy, never a longer or shorter cut (#297).
+func TestEquivalentCatalogSongID(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/me/library/songs/i.lib" {
+			writeJSON(t, w, map[string]any{"data": []any{
+				map[string]any{"id": "i.lib", "attributes": map[string]any{"durationInMillis": 199000}},
+			}})
+			return
+		}
+		if r.URL.Path != "/catalog/us/songs" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery = r.URL.Query().Get("filter[equivalents]")
+		writeJSON(t, w, map[string]any{"data": []any{
+			map[string]any{"id": "old", "attributes": map[string]any{"durationInMillis": 200000}},
+			map[string]any{"id": "extended", "attributes": map[string]any{"durationInMillis": 380000}},
+			map[string]any{"id": "remaster", "attributes": map[string]any{"durationInMillis": 202500}},
+		}})
+	}))
+	defer srv.Close()
+	p := newTestProvider(t, srv)
+	ctx := context.Background()
+
+	got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 200*time.Second)
+	if err != nil || got != "remaster" {
+		t.Fatalf("EquivalentCatalogSongID = %q, %v; want remaster", got, err)
+	}
+	if gotQuery != "old" {
+		t.Errorf("filter[equivalents] = %q, want old", gotQuery)
+	}
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 100*time.Second); err == nil {
+		t.Errorf("no candidate near 100s, got %q", got)
+	}
+	// Queued by ID alone: the library copy supplies the length.
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 0); err != nil || got != "remaster" {
+		t.Errorf("length from library: got %q, %v; want remaster", got, err)
+	}
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.gone", "old", 0); err == nil {
+		t.Errorf("no length anywhere must not pick a replacement, got %q", got)
+	}
+}
