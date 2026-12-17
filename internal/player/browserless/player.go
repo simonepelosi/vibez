@@ -96,6 +96,7 @@ type Player struct {
 	autoRecoveredTrack string                   // track ID of last automatic mid-stream recovery
 	autoRecoveredAt    time.Time                // timestamp of last automatic mid-stream recovery
 	nowFn              func() time.Time         // optional clock override for tests
+	equivIDs           sync.Map                 // withdrawn catalog ID -> current one (#297)
 	ended              bool                     // queue played through to the end
 	shufflePlayed      map[string]bool          // track IDs already played in this shuffle pass
 	shuffleCurID       string                   // track ID last marked played by shuffleNextLocked
@@ -122,6 +123,49 @@ func (p *Player) SetLocalMatcher(m *local.Matcher) {
 	p.mu.Lock()
 	p.localMatcher = m
 	p.mu.Unlock()
+}
+
+// prepareTrack prepares t's stream under catalogID. A library song whose
+// catalog ID Apple has withdrawn (its release was re-issued under new IDs)
+// fails as unavailable (#297); it is retried once under the current catalog
+// song of the same length, and the mapping is remembered so later plays go
+// straight there. It returns the catalog ID that was prepared.
+func (p *Player) prepareTrack(ctx context.Context, prov *apple.AppleProvider, streamer *StreamServer, t provider.Track, catalogID string, prefer256k bool) (string, string, time.Duration, error) {
+	if v, ok := p.equivIDs.Load(catalogID); ok {
+		catalogID = v.(string)
+	}
+	streamURL, duration, err := streamer.PrepareTrack(ctx, catalogID, prefer256k)
+	if !errors.Is(err, license.ErrTrackUnavailable) || prov == nil || ctx.Err() != nil ||
+		!strings.HasPrefix(t.ID, "i.") || strings.HasPrefix(catalogID, "i.") {
+		return catalogID, streamURL, duration, err
+	}
+	alt, lookupErr := prov.EquivalentCatalogSongID(ctx, t.ID, catalogID, t.Duration)
+	if lookupErr != nil {
+		return catalogID, streamURL, duration, err
+	}
+	altURL, altDur, altErr := streamer.PrepareTrack(ctx, alt, prefer256k)
+	if altErr != nil {
+		return catalogID, "", 0, altErr
+	}
+	p.equivIDs.Store(catalogID, alt)
+	return alt, altURL, altDur, nil
+}
+
+// backfillEquivalent points t at the replacement catalog song id. A track
+// queued by ID alone has no metadata yet, because the lookup under the
+// withdrawn ID found nothing; it is fetched under the replacement instead.
+func backfillEquivalent(ctx context.Context, prov *apple.AppleProvider, t provider.Track, id string) provider.Track {
+	t.CatalogID = id
+	if t.Title != "" || prov == nil {
+		return t
+	}
+	if fetched, err := prov.GetCatalogTracks(ctx, []string{id}); err == nil && len(fetched) > 0 {
+		meta := fetched[0]
+		meta.ID = t.ID
+		meta.CatalogID = id
+		return meta
+	}
+	return t
 }
 
 func localFileURI(path string) string {
@@ -798,9 +842,12 @@ func (p *Player) scheduleNextPrefetch() {
 		if streamer == nil {
 			return
 		}
-		streamURL, duration, err := streamer.PrepareTrack(ctx, catalogID, prefer256k)
+		preparedID, streamURL, duration, err := p.prepareTrack(ctx, prov, streamer, nextTrack, catalogID, prefer256k)
 		if err != nil || ctx.Err() != nil {
 			return
+		}
+		if preparedID != catalogID {
+			nextTrack = backfillEquivalent(ctx, prov, nextTrack, preparedID)
 		}
 		p.mu.Lock()
 		if p.closed || p.prefetchGen != gen || ctx.Err() != nil {
@@ -997,7 +1044,22 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 		if streamer == nil {
 			return
 		}
-		streamURL, duration, err := streamer.PrepareTrack(ctx, catalogID, prefer256k)
+		staleID := catalogID
+		catalogID, streamURL, duration, err := p.prepareTrack(ctx, prov, streamer, t, catalogID, prefer256k)
+		if err == nil && catalogID != staleID {
+			t = backfillEquivalent(ctx, prov, t, catalogID)
+			p.mu.Lock()
+			active := !p.closed && p.playGen == gen && ctx.Err() == nil
+			if active {
+				tCopy := t
+				p.state.Track = &tCopy
+			}
+			logState := p.state
+			p.mu.Unlock()
+			if active {
+				p.bcast.SendLog(logState, "[equivalent] "+staleID+" withdrawn, playing "+catalogID)
+			}
+		}
 		if err != nil {
 			// An explicit cancel means a newer user action (Next, Stop, Pause,
 			// ClearQueue, RemoveFromQueue, Close) superseded this load and
