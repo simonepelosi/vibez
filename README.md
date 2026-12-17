@@ -130,6 +130,29 @@ go build -o vibez.exe .
 
 Apple Music streaming and `--local` file playback (MP3, FLAC, M4A, WAV) run natively via Windows Media Foundation and `waveOut` with a 10-band biquad equalizer — no browser installation required. Configuration lives at `%APPDATA%\vibez\config.json` and the Widevine cache at `%LOCALAPPDATA%\vibez\cdm`.
 
+### Verifying a download
+
+The installer and the built-in updater already check each archive against the release's `checksums.txt`. To check a manual download, fetch `checksums.txt` from the same release and run, in the download folder:
+
+```sh
+sha256sum -c --ignore-missing checksums.txt          # Linux
+shasum -a 256 -c --ignore-missing checksums.txt      # macOS
+```
+
+```powershell
+# Windows: prints True when the hash matches
+$h = (Get-FileHash vibez_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+(Select-String -Path checksums.txt -SimpleMatch vibez_windows_amd64.zip).Line.StartsWith($h)
+```
+
+A matching checksum shows the file arrived intact. To check that it was built by this repository's release workflow from the tagged source, verify its [build provenance attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify vibez_linux_amd64.tar.gz --repo simonepelosi/vibez
+```
+
+Every release archive and `checksums.txt` itself are attested, starting with v2.2.2. The command exits non-zero if the file was modified or did not come from a vibez release build.
+
 ### From source
 
 Prebuilt release binaries fetch short-lived Apple developer tokens automatically from the [token broker](worker/README.md), so end users do **not** need an Apple Developer account. When building from source yourself:
