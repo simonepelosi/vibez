@@ -109,11 +109,13 @@ type Player struct {
 	bgWg               sync.WaitGroup
 }
 
-// ResetSessionExpired re-arms OnSessionExpired after a successful re-login.
+// ResetSessionExpired re-arms OnSessionExpired and drops storefront-specific
+// cached equivalent catalog IDs after a successful re-login.
 func (p *Player) ResetSessionExpired() {
 	p.mu.Lock()
 	p.sessionExpiredOnce = sync.Once{}
 	p.mu.Unlock()
+	p.equivIDs.Clear()
 }
 
 // SetLocalMatcher configures a local lossless file matcher for hybrid playback.
@@ -131,19 +133,31 @@ func (p *Player) SetLocalMatcher(m *local.Matcher) {
 // song of the same length, and the mapping is remembered so later plays go
 // straight there. It returns the catalog ID that was prepared.
 func (p *Player) prepareTrack(ctx context.Context, prov *apple.AppleProvider, streamer *StreamServer, t provider.Track, catalogID string, prefer256k bool) (string, string, time.Duration, error) {
+	return p.prepareTrackWith(ctx, prov, func(ctx context.Context, id string) (string, time.Duration, error) {
+		return streamer.PrepareTrack(ctx, id, prefer256k)
+	}, t, catalogID)
+}
+
+func (p *Player) prepareTrackWith(
+	ctx context.Context,
+	prov *apple.AppleProvider,
+	prepareFn func(ctx context.Context, id string) (string, time.Duration, error),
+	t provider.Track,
+	catalogID string,
+) (string, string, time.Duration, error) {
 	if v, ok := p.equivIDs.Load(catalogID); ok {
 		catalogID = v.(string)
 	}
-	streamURL, duration, err := streamer.PrepareTrack(ctx, catalogID, prefer256k)
+	streamURL, duration, err := prepareFn(ctx, catalogID)
 	if !errors.Is(err, license.ErrTrackUnavailable) || prov == nil || ctx.Err() != nil ||
 		!strings.HasPrefix(t.ID, "i.") || strings.HasPrefix(catalogID, "i.") {
 		return catalogID, streamURL, duration, err
 	}
-	alt, lookupErr := prov.EquivalentCatalogSongID(ctx, t.ID, catalogID, t.Duration)
+	alt, lookupErr := prov.EquivalentCatalogSongID(ctx, t.ID, catalogID, t.Duration, t.ContentRating)
 	if lookupErr != nil {
 		return catalogID, streamURL, duration, err
 	}
-	altURL, altDur, altErr := streamer.PrepareTrack(ctx, alt, prefer256k)
+	altURL, altDur, altErr := prepareFn(ctx, alt)
 	if altErr != nil {
 		return catalogID, "", 0, altErr
 	}
