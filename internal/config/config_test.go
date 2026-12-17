@@ -634,3 +634,35 @@ func TestConfig_StateConcurrencyAndSave(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestListeningHistoryEnabled(t *testing.T) {
+	var nilCfg *config.Config
+	if !nilCfg.ListeningHistoryEnabled() {
+		t.Error("a nil config must default to reporting plays")
+	}
+	if !(&config.Config{}).ListeningHistoryEnabled() {
+		t.Error("an unset listening_history must default to true")
+	}
+
+	path := writeCfg(t, map[string]any{"listening_history": false})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListeningHistoryEnabled() {
+		t.Error("listening_history=false must turn reporting off")
+	}
+
+	// The choice survives a save, so :logout or a volume change cannot turn it back on.
+	out := filepath.Join(t.TempDir(), "saved.json")
+	if err := cfg.Save(out); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ListeningHistoryEnabled() {
+		t.Error("listening_history=false was lost on save")
+	}
+}

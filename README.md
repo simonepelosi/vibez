@@ -89,6 +89,7 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 - **Linux MPRIS D-Bus** — media keys, desktop player widgets, and automatic desktop entry/icon installation
 - **Windows SMTC** — native System Media Transport Controls for hardware media keys, volume flyout, and desktop widgets such as YASB
 - **Discord Rich Presence** — displays the playing track, artist, album, cover art, and timestamps (disable with `--no-discord` or `"discord_rpc": false`)
+- **Apple Music listening history** — plays are reported to Apple Music so they appear in Recently Played, Replay and your recommendations (turn off with `"listening_history": false`)
 - **Last.fm scrobbling** — connect once with `vibez auth lastfm login`
 - **Built-in updater** — checks GitHub Releases on startup with checksum verification and seamless restart (skip with `--no-update`)
 
@@ -414,6 +415,7 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
   "music_dir": "/path/to/your/Music",
   "hybrid_playback": false,
   "discord_rpc": true,
+  "listening_history": true,
   "vibe_backend": "auto",
   "vibe_model": "",
   "vibe_endpoint": "",
@@ -432,6 +434,7 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `hybrid_playback` | Prefer matching local lossless files in Apple Music queues (`--hybrid` enables for the current launch only) | `false` |
 | `discord_rpc` | Enable Discord Rich Presence (`--no-discord` overrides at runtime) | `true` |
 | `discord_client_id` | Custom Discord application ID override | `""` |
+| `listening_history` | Report plays to Apple Music (Recently Played, Replay, recommendations). Apple's own "Use Listening History" account setting still applies | `true` |
 | `vibe_backend` | Vibe planner: `"auto"`, `"ollama"`, `"lmstudio"`, `"llamacpp"`, `"openai"` (OpenAI-compat local URL), `"keyword"` | `"auto"` |
 | `vibe_model` | Optional model name override for the Vibe LLM planner | auto-detected |
 | `vibe_endpoint` | Custom URL for Ollama / LM Studio / `llama-server` / OpenAI-compatible runtime | local defaults |

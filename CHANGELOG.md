@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Plays reported to Apple Music (#298)** — since `v2.0.0` nothing reported plays, so Recently Played, Replay and the recommendations never heard about anything played in vibez. A new reporter sends the same play activity events MusicKit JS did (`PLAY_START` when a song starts, `PLAY_END` with the position and reason when it pauses, ends or is replaced, and on exit) to Apple's play activity service, using the existing developer and user tokens, and never follows a redirect. A song cut short by another is reported as a different item being selected, not as a skip. Turn it off with `"listening_history": false`.
+
 ## [2.3.8] — 2026-12-17
 
 ### Fixed

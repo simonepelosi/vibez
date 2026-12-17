@@ -402,7 +402,10 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	defer hybridState.closeAndWait()
 	defer cancelScan()
 	defer authState.cancelActive()
-	var stopRPC func()
+	var (
+		stopRPC      func()
+		stopActivity func()
+	)
 
 	go func() {
 		hybridState.startStartupScan()
@@ -539,6 +542,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		// Last.fm scrobbler & Discord RPC integration
 		startLastfmScrobbler(cfg, blPlayer, debugLog)
 		stopRPC = startDiscordRPC(cfg, blPlayer, debugLog)
+		stopActivity = startPlayActivity(cfg, blPlayer, debugLog)
 
 		backendLabel := browserlessBackendLabel(audioBitrateKbps)
 		prog.Send(tui.EngineReadyMsg{
@@ -553,6 +557,9 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	hybridState.closeAndWait()
 	if stopRPC != nil {
 		stopRPC()
+	}
+	if stopActivity != nil {
+		stopActivity()
 	}
 
 	select {
