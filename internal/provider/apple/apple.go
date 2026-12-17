@@ -1932,17 +1932,28 @@ func (a *AppleProvider) EquivalentCatalogSongID(ctx context.Context, libraryID, 
 	if err := a.do(req, &resp); err != nil {
 		return "", err
 	}
+	// Only playable songs count (the same test Search applies), and of those
+	// the closest in length wins: an exact match can follow a near one.
+	best, bestDiff := "", equivalentDurationSlack+1
 	for _, s := range resp.Data {
 		if s.ID == catalogID || validateResourceID(s.ID) != nil {
 			continue
 		}
-		diff := time.Duration(s.Attributes.DurationMs)*time.Millisecond - want
-		if diff < -equivalentDurationSlack || diff > equivalentDurationSlack {
+		if pp := s.Attributes.PlayParams; pp == nil || pp.Kind != "song" {
 			continue
 		}
-		return s.ID, nil
+		if s.Attributes.DurationMs <= 0 {
+			continue
+		}
+		diff := (time.Duration(s.Attributes.DurationMs)*time.Millisecond - want).Abs()
+		if diff <= equivalentDurationSlack && diff < bestDiff {
+			best, bestDiff = s.ID, diff
+		}
 	}
-	return "", fmt.Errorf("no current catalog song matches %q", provider.Clean(catalogID))
+	if best == "" {
+		return "", fmt.Errorf("no current catalog song matches %q", provider.Clean(catalogID))
+	}
+	return best, nil
 }
 
 // librarySongDuration returns the length of library song libraryID.

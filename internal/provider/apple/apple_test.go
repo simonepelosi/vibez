@@ -2123,16 +2123,29 @@ func TestEquivalentCatalogSongID(t *testing.T) {
 			return
 		}
 		gotQuery = r.URL.Query().Get("filter[equivalents]")
+		song := func(id string, ms int, kind string) map[string]any {
+			attrs := map[string]any{"durationInMillis": ms}
+			if kind != "" {
+				attrs["playParams"] = map[string]any{"id": id, "kind": kind}
+			}
+			return map[string]any{"id": id, "attributes": attrs}
+		}
 		writeJSON(t, w, map[string]any{"data": []any{
-			map[string]any{"id": "old", "attributes": map[string]any{"durationInMillis": 200000}},
-			map[string]any{"id": "extended", "attributes": map[string]any{"durationInMillis": 380000}},
-			map[string]any{"id": "remaster", "attributes": map[string]any{"durationInMillis": 202500}},
+			song("old", 200000, "song"),
+			song("extended", 380000, "song"),
+			song("unplayable", 200000, ""),      // no playParams: radio-only
+			song("video", 200000, "musicVideo"), // not a song
+			song("nolength", 0, "song"),         // must not match a short track
+			song("near", 204000, "song"),        // inside the slack, but further off
+			song("remaster", 200500, "song"),
 		}})
 	}))
 	defer srv.Close()
 	p := newTestProvider(t, srv)
 	ctx := context.Background()
 
+	// Exact-length candidates that cannot play are skipped, and the closest
+	// playable one wins although near comes first.
 	got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 200*time.Second)
 	if err != nil || got != "remaster" {
 		t.Fatalf("EquivalentCatalogSongID = %q, %v; want remaster", got, err)
@@ -2142,6 +2155,14 @@ func TestEquivalentCatalogSongID(t *testing.T) {
 	}
 	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 100*time.Second); err == nil {
 		t.Errorf("no candidate near 100s, got %q", got)
+	}
+	// Only the length-less song is within 5s of a 3s track; it must not match.
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 3*time.Second); err == nil {
+		t.Errorf("a song with no length matched a 3s track: %q", got)
+	}
+	// remaster above came after near and still won; here near is closer.
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 204*time.Second); err != nil || got != "near" {
+		t.Errorf("want near for 204s, got %q, %v", got, err)
 	}
 	// Queued by ID alone: the library copy supplies the length.
 	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 0); err != nil || got != "remaster" {

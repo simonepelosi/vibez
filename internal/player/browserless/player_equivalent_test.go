@@ -35,7 +35,7 @@ func (r *equivalentRig) player(t *testing.T, track provider.Track) (*Player, <-c
 			r.mu.Lock()
 			r.equivalents++
 			r.mu.Unlock()
-			_, _ = w.Write([]byte(`{"data":[{"id":"new","attributes":{"durationInMillis":200000}}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"new","attributes":{"durationInMillis":200000,"playParams":{"id":"new","kind":"song"}}}]}`))
 			return
 		}
 		var body struct {
