@@ -97,6 +97,10 @@ type Player struct {
 	autoRecoveredAt    time.Time                // timestamp of last automatic mid-stream recovery
 	nowFn              func() time.Time         // optional clock override for tests
 	ended              bool                     // queue played through to the end
+	shufflePlayed      map[string]bool          // track IDs already played in this shuffle pass
+	shuffleCurID       string                   // track ID last marked played by shuffleNextLocked
+	shuffleNextID      string                   // track ID picked to play next under shuffle
+	shuffleNewPass     bool                     // shuffleNextID opens a new repeat-all pass
 	sessionExpiredOnce sync.Once
 	doneCh             chan struct{}
 	pollWakeCh         chan struct{}
@@ -492,14 +496,112 @@ func (p *Player) nextCandidateLocked() (int, provider.Track, bool) {
 			return p.idx, p.queue[p.idx], true
 		}
 	case p.state.ShuffleMode && len(p.queue) > 1:
-		nextIdx := rand.Intn(len(p.queue)) //nolint:gosec // G404: weak random is sufficient for music shuffle
-		return nextIdx, p.queue[nextIdx], true
+		if nextIdx, ok := p.shuffleNextLocked(); ok {
+			return nextIdx, p.queue[nextIdx], true
+		}
+		return 0, provider.Track{}, false
 	case p.idx+1 < len(p.queue):
 		return p.idx + 1, p.queue[p.idx+1], true
 	case p.state.RepeatMode == player.RepeatModeAll:
 		return 0, p.queue[0], true
 	}
 	return 0, provider.Track{}, false
+}
+
+// shuffleNextLocked returns the queue index that plays after the current
+// track under shuffle: a random track not yet played in this pass. Once every
+// track has played, repeat-all starts a new pass and repeat-off ends playback.
+// The pick is kept until it plays, so prefetch and Next agree on it. Tracks
+// are keyed by ID, which survives queue edits. A new pass only takes effect
+// when playback reaches its first track, so changing repeat or the queue
+// before then still sees the finished pass. Requires p.mu held for writing.
+func (p *Player) shuffleNextLocked() (int, bool) {
+	if p.shufflePlayed == nil {
+		p.shufflePlayed = make(map[string]bool)
+	}
+	cur := ""
+	if p.idx >= 0 && p.idx < len(p.queue) {
+		cur = p.queue[p.idx].ID
+	}
+	if cur != p.shuffleCurID {
+		p.shuffleCurID = cur
+		if p.shuffleNewPass {
+			clear(p.shufflePlayed)
+			p.shuffleNewPass = false
+			p.shuffleNextID = ""
+		}
+		if cur != "" {
+			p.shufflePlayed[cur] = true
+		}
+	}
+	if p.shuffleNewPass && p.state.RepeatMode != player.RepeatModeAll {
+		p.shuffleNewPass = false
+		p.shuffleNextID = ""
+	}
+	if p.shuffleNextID != "" {
+		if i, ok := p.shuffleIndexLocked(p.shuffleNextID); ok && (p.shuffleNewPass || !p.shufflePlayed[p.shuffleNextID]) {
+			return i, true
+		}
+		p.shuffleNextID = ""
+		p.shuffleNewPass = false
+	}
+	var candidates []int
+	for i, t := range p.queue {
+		if !p.shufflePlayed[t.ID] {
+			candidates = append(candidates, i)
+		}
+	}
+	if len(candidates) == 0 {
+		if p.state.RepeatMode != player.RepeatModeAll {
+			return 0, false
+		}
+		// Every track has played: the next pick opens a new pass. It
+		// avoids the current track, and falls back to another position
+		// when every entry shares the current track's ID.
+		for i, t := range p.queue {
+			if t.ID != cur {
+				candidates = append(candidates, i)
+			}
+		}
+		if len(candidates) == 0 {
+			for i := range p.queue {
+				if i != p.idx {
+					candidates = append(candidates, i)
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			return 0, false
+		}
+		p.shuffleNewPass = true
+	}
+	nextIdx := candidates[rand.Intn(len(candidates))] //nolint:gosec // G404: weak random is sufficient for music shuffle
+	p.shuffleNextID = p.queue[nextIdx].ID
+	return nextIdx, true
+}
+
+// shuffleIndexLocked returns the queue index of the track with the given ID,
+// preferring one other than the current position. Requires p.mu held.
+func (p *Player) shuffleIndexLocked(id string) (int, bool) {
+	found := -1
+	for i, t := range p.queue {
+		if t.ID != id {
+			continue
+		}
+		if i != p.idx {
+			return i, true
+		}
+		found = i
+	}
+	return found, found >= 0
+}
+
+// resetShuffleLocked starts a new shuffle pass. Requires p.mu held for writing.
+func (p *Player) resetShuffleLocked() {
+	clear(p.shufflePlayed)
+	p.shuffleCurID = ""
+	p.shuffleNextID = ""
+	p.shuffleNewPass = false
 }
 
 func (p *Player) handleStreamStart(uri string) {
@@ -941,7 +1043,10 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 				s := p.state
 				s.Error = "CONTENT_RESTRICTED: " + err.Error()
 				s.SkippedID = skippedID
-				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll || p.state.ShuffleMode)
+				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll)
+				if p.state.ShuffleMode && len(p.queue) > 1 {
+					_, hasMore = p.shuffleNextLocked()
+				}
 				p.mu.Unlock()
 				p.signalPoll()
 				p.bcast.SendLog(s, "[skip] "+skippedID+": "+err.Error())
@@ -1021,6 +1126,9 @@ func (p *Player) Play() error {
 	if (p.curStreamURL == "" || p.ended) && len(p.queue) > 0 {
 		if p.ended || p.idx < 0 || p.idx >= len(p.queue) {
 			p.idx = 0
+		}
+		if p.ended {
+			p.resetShuffleLocked()
 		}
 		t := p.queue[p.idx]
 		resumePos := time.Duration(0)
@@ -1144,6 +1252,7 @@ func (p *Player) Next() error {
 	}
 
 	var nextIdx int
+	endOfQueue := false
 	switch {
 	case p.state.RepeatMode == player.RepeatModeOne:
 		if p.idx < 0 || p.idx >= len(p.queue) {
@@ -1151,12 +1260,16 @@ func (p *Player) Next() error {
 		}
 		nextIdx = p.idx
 	case p.state.ShuffleMode && len(p.queue) > 1:
-		if p.nextPrep != nil && p.nextPrep.idx >= 0 && p.nextPrep.idx < len(p.queue) {
-			nextIdx = p.nextPrep.idx
-		} else {
-			nextIdx = rand.Intn(len(p.queue)) //nolint:gosec // G404: weak random is sufficient for music shuffle
-		}
+		var ok bool
+		nextIdx, ok = p.shuffleNextLocked()
+		endOfQueue = !ok
 	case p.state.RepeatMode == player.RepeatModeOff && p.idx >= len(p.queue)-1:
+		endOfQueue = true
+	default:
+		nextIdx = (p.idx + 1) % len(p.queue)
+	}
+
+	if endOfQueue {
 		p.playGen++
 		if p.playCtx != nil {
 			p.playCtx()
@@ -1181,8 +1294,6 @@ func (p *Player) Next() error {
 		p.withSink(func(sk audioSink) { sk.Stop() })
 		p.bcast.Send(s)
 		return nil
-	default:
-		nextIdx = (p.idx + 1) % len(p.queue)
 	}
 
 	p.idx = nextIdx
@@ -1408,6 +1519,7 @@ func (p *Player) SetQueue(ids []string) error {
 	p.mu.Lock()
 	p.queue = tracks
 	p.idx = 0
+	p.resetShuffleLocked()
 	t := p.queue[0]
 	p.mu.Unlock()
 
@@ -1440,6 +1552,7 @@ func (p *Player) SetPlaylist(playlistID string, startIdx int) error {
 	} else {
 		p.idx = 0
 	}
+	p.resetShuffleLocked()
 	t := p.queue[p.idx]
 	p.mu.Unlock()
 
@@ -1489,6 +1602,7 @@ func (p *Player) SetRepeat(mode int) error {
 func (p *Player) SetShuffle(on bool) error {
 	p.mu.Lock()
 	p.state.ShuffleMode = on
+	p.resetShuffleLocked()
 	s := p.state
 	p.mu.Unlock()
 	p.signalPoll()
@@ -1636,6 +1750,7 @@ func (p *Player) ClearQueue() error {
 	p.stagedPreps = nil
 	p.queue = nil
 	p.idx = 0
+	p.resetShuffleLocked()
 	p.curStream = ""
 	p.curStreamURL = ""
 	p.curStreamAt = time.Time{}
