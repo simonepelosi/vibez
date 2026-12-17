@@ -1,7 +1,9 @@
 package browserless
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -166,5 +168,68 @@ func TestBackfillEquivalent(t *testing.T) {
 	got = backfillEquivalent(ctx, prov, provider.Track{ID: "i.lib", CatalogID: "old", Title: "Kept"}, "new")
 	if got.Title != "Kept" || got.CatalogID != "new" {
 		t.Errorf("titled track = %+v; want its own title kept, CatalogID new", got)
+	}
+}
+
+// A working replacement is cached for subsequent plays and cleared on re-login
+// (in case the user switches accounts or storefronts).
+func TestPrepareTrackWith_CachesWorkingReplacementAndClearsOnReset(t *testing.T) {
+	var lookups int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/catalog/us/songs" {
+			http.NotFound(w, req)
+			return
+		}
+		lookups++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"new","attributes":{"durationInMillis":200000,"contentRating":"explicit","playParams":{"id":"new","kind":"song"}}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	prov := apple.New(&config.Config{AppleDeveloperToken: "dev", AppleUserToken: "user", StoreFront: "us"}) //nolint:gosec // G101: test credentials
+	prov.SetBaseURL(srv.URL)
+
+	var prepared []string
+	prepareFn := func(_ context.Context, id string) (string, time.Duration, error) {
+		prepared = append(prepared, id)
+		if id == "old" {
+			return "", 0, fmt.Errorf("fetch playback info: %w (song old)", license.ErrTrackUnavailable)
+		}
+		return "http://127.0.0.1/stream/" + id + ".aac", 200 * time.Second, nil
+	}
+
+	p := &Player{}
+	track := provider.Track{ID: "i.lib", CatalogID: "old", Title: "Abacab", Duration: 200 * time.Second, ContentRating: "explicit"}
+	ctx := t.Context()
+
+	// First play resolves "old" -> "new" and caches the working replacement.
+	gotID, gotURL, gotDur, err := p.prepareTrackWith(ctx, prov, prepareFn, track, "old")
+	if err != nil || gotID != "new" || gotURL != "http://127.0.0.1/stream/new.aac" || gotDur != 200*time.Second {
+		t.Fatalf("first prepare = (%q, %q, %v, %v); want (new, stream/new.aac, 200s, nil)", gotID, gotURL, gotDur, err)
+	}
+	if !slices.Equal(prepared, []string{"old", "new"}) || lookups != 1 {
+		t.Fatalf("first play: prepared=%v lookups=%d; want [old new] and 1", prepared, lookups)
+	}
+
+	// Second play goes straight to "new" with no dead webPlayback call and no lookup.
+	gotID, _, _, err = p.prepareTrackWith(ctx, prov, prepareFn, track, "old")
+	if err != nil || gotID != "new" {
+		t.Fatalf("second prepare = (%q, %v); want (new, nil)", gotID, err)
+	}
+	if !slices.Equal(prepared, []string{"old", "new", "new"}) || lookups != 1 {
+		t.Fatalf("second play: prepared=%v lookups=%d; want [old new new] and 1", prepared, lookups)
+	}
+
+	// Re-login resets session state and drops storefront-specific cached equivalents.
+	p.ResetSessionExpired()
+	if _, ok := p.equivIDs.Load("old"); ok {
+		t.Fatal("ResetSessionExpired must clear cached equivIDs")
+	}
+	gotID, _, _, err = p.prepareTrackWith(ctx, prov, prepareFn, track, "old")
+	if err != nil || gotID != "new" {
+		t.Fatalf("post-reset prepare = (%q, %v); want (new, nil)", gotID, err)
+	}
+	if lookups != 2 {
+		t.Fatalf("post-reset lookups = %d, want 2", lookups)
 	}
 }

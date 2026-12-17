@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,47 @@ func readBoundedErrorBody(r io.Reader) string {
 	return provider.Clean(string(raw))
 }
 
+const (
+	maxFailureTypeRunes    = 32
+	maxFailureMessageRunes = 160
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+// formatWebPlaybackFailure formats Apple's optional failureType and
+// customerMessage fields from an empty webPlayback response for diagnostic
+// logs while keeping untrusted upstream text sanitized and bounded.
+func formatWebPlaybackFailure(failureType any, customerMessage string) string {
+	var ft string
+	switch v := failureType.(type) {
+	case nil:
+	case string:
+		ft = strings.TrimSpace(provider.Clean(v))
+	case float64:
+		ft = strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		ft = strings.TrimSpace(provider.Clean(fmt.Sprint(v)))
+	}
+	ft = truncateRunes(ft, maxFailureTypeRunes)
+	msg := truncateRunes(strings.TrimSpace(provider.Clean(customerMessage)), maxFailureMessageRunes)
+	switch {
+	case ft != "" && msg != "":
+		return "failureType " + ft + ": " + msg
+	case ft != "":
+		return "failureType " + ft
+	case msg != "":
+		return msg
+	default:
+		return ""
+	}
+}
+
 // FetchPlaybackInfo requests playback metadata and HLS stream URLs from Apple MZPlay.
 func (c *Client) FetchPlaybackInfo(ctx context.Context, songID string, prefer256k bool) (*PlaybackInfo, error) {
 	if songID == "" || strings.ContainsAny(songID, "/\\?#\r\n\x00") {
@@ -198,7 +240,9 @@ func (c *Client) FetchPlaybackInfo(ctx context.Context, songID string, prefer256
 	}
 
 	var result struct {
-		SongList []struct {
+		FailureType     any    `json:"failureType"`
+		CustomerMessage string `json:"customerMessage"`
+		SongList        []struct {
 			SongID          any     `json:"songId"`
 			HLSKeyServerURL string  `json:"hls-key-server-url"`
 			WidevineCertURL string  `json:"widevine-cert-url"`
@@ -210,7 +254,11 @@ func (c *Client) FetchPlaybackInfo(ctx context.Context, songID string, prefer256
 		return nil, fmt.Errorf("decoding webPlayback response: %w", err)
 	}
 	if len(result.SongList) == 0 || len(result.SongList[0].Assets) == 0 {
-		return nil, fmt.Errorf("%w (song %s)", ErrTrackUnavailable, songID)
+		cleanID := provider.Clean(songID)
+		if detail := formatWebPlaybackFailure(result.FailureType, result.CustomerMessage); detail != "" {
+			return nil, fmt.Errorf("%w (song %s: %s)", ErrTrackUnavailable, cleanID, detail)
+		}
+		return nil, fmt.Errorf("%w (song %s)", ErrTrackUnavailable, cleanID)
 	}
 
 	item := result.SongList[0]
@@ -291,7 +339,9 @@ func (c *Client) FetchLibraryAssetURL(ctx context.Context, libraryID string) (st
 	}
 
 	var result struct {
-		SongList []struct {
+		FailureType     any    `json:"failureType"`
+		CustomerMessage string `json:"customerMessage"`
+		SongList        []struct {
 			Assets []Asset `json:"assets"`
 		} `json:"songList"`
 	}
@@ -299,7 +349,11 @@ func (c *Client) FetchLibraryAssetURL(ctx context.Context, libraryID string) (st
 		return "", fmt.Errorf("decoding webPlayback response: %w", err)
 	}
 	if len(result.SongList) == 0 || len(result.SongList[0].Assets) == 0 || result.SongList[0].Assets[0].URL == "" {
-		return "", fmt.Errorf("%w (library item %s)", ErrTrackUnavailable, provider.Clean(libraryID))
+		cleanID := provider.Clean(libraryID)
+		if detail := formatWebPlaybackFailure(result.FailureType, result.CustomerMessage); detail != "" {
+			return "", fmt.Errorf("%w (library item %s: %s)", ErrTrackUnavailable, cleanID, detail)
+		}
+		return "", fmt.Errorf("%w (library item %s)", ErrTrackUnavailable, cleanID)
 	}
 	assetURL := result.SongList[0].Assets[0].URL
 	if err := ValidateUpstreamURL(assetURL); err != nil {

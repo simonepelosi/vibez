@@ -52,10 +52,64 @@ func TestFetchLibraryAssetURLSendsUniversalLibraryID(t *testing.T) {
 func TestFetchLibraryAssetURLEmptySongListIsUnavailable(t *testing.T) {
 	c := NewClient(&config.Config{})
 	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return jsonResponse(`{"failureType":"1010","songList":[]}`), nil
+		return jsonResponse(`{"failureType":"1010","customerMessage":"Item not found.","songList":[]}`), nil
 	})
-	if _, err := c.FetchLibraryAssetURL(context.Background(), "i.x"); !errors.Is(err, ErrTrackUnavailable) {
+	_, err := c.FetchLibraryAssetURL(context.Background(), "i.x")
+	if !errors.Is(err, ErrTrackUnavailable) {
 		t.Fatalf("err = %v, want ErrTrackUnavailable", err)
+	}
+	if !strings.Contains(err.Error(), "failureType 1010: Item not found.") {
+		t.Errorf("err = %q, want failureType and customerMessage included", err.Error())
+	}
+}
+
+func TestFetchPlaybackInfoUnavailableIncludesFailureDetails(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantSub string
+		forbid  string
+	}{
+		{
+			name:    "string failureType and customerMessage",
+			body:    `{"failureType":"3076","customerMessage":"This song is currently unavailable.","songList":[]}`,
+			wantSub: "(song 1676003096: failureType 3076: This song is currently unavailable.)",
+		},
+		{
+			name:    "numeric failureType",
+			body:    `{"failureType":3076,"songList":[]}`,
+			wantSub: "(song 1676003096: failureType 3076)",
+		},
+		{
+			name:    "sanitizes ANSI control sequences",
+			body:    `{"failureType":"3076","customerMessage":"\u001b[31mBlocked\u001b[0m","songList":[]}`,
+			wantSub: "failureType 3076: Blocked",
+			forbid:  "\x1b",
+		},
+		{
+			name:    "empty songList without details",
+			body:    `{"songList":[]}`,
+			wantSub: "(song 1676003096)",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(&config.Config{})
+			c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonResponse(tc.body), nil
+			})
+			_, err := c.FetchPlaybackInfo(t.Context(), "1676003096", true)
+			if !errors.Is(err, ErrTrackUnavailable) {
+				t.Fatalf("err = %v, want ErrTrackUnavailable", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("err = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if tc.forbid != "" && strings.Contains(err.Error(), tc.forbid) {
+				t.Errorf("err = %q, must not contain %q", err.Error(), tc.forbid)
+			}
+		})
 	}
 }
 

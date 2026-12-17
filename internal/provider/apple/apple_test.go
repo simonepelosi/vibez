@@ -2146,29 +2146,81 @@ func TestEquivalentCatalogSongID(t *testing.T) {
 
 	// Exact-length candidates that cannot play are skipped, and the closest
 	// playable one wins although near comes first.
-	got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 200*time.Second)
+	got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 200*time.Second, "")
 	if err != nil || got != "remaster" {
 		t.Fatalf("EquivalentCatalogSongID = %q, %v; want remaster", got, err)
 	}
 	if gotQuery != "old" {
 		t.Errorf("filter[equivalents] = %q, want old", gotQuery)
 	}
-	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 100*time.Second); err == nil {
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 100*time.Second, ""); err == nil {
 		t.Errorf("no candidate near 100s, got %q", got)
 	}
 	// Only the length-less song is within 5s of a 3s track; it must not match.
-	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 3*time.Second); err == nil {
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 3*time.Second, ""); err == nil {
 		t.Errorf("a song with no length matched a 3s track: %q", got)
 	}
 	// remaster above came after near and still won; here near is closer.
-	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 204*time.Second); err != nil || got != "near" {
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 204*time.Second, ""); err != nil || got != "near" {
 		t.Errorf("want near for 204s, got %q, %v", got, err)
 	}
 	// Queued by ID alone: the library copy supplies the length.
-	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 0); err != nil || got != "remaster" {
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.lib", "old", 0, ""); err != nil || got != "remaster" {
 		t.Errorf("length from library: got %q, %v; want remaster", got, err)
 	}
-	if got, err := p.EquivalentCatalogSongID(ctx, "i.gone", "old", 0); err == nil {
+	if got, err := p.EquivalentCatalogSongID(ctx, "i.gone", "old", 0, ""); err == nil {
 		t.Errorf("no length anywhere must not pick a replacement, got %q", got)
+	}
+}
+
+func TestEquivalentCatalogSongID_PrefersMatchingContentRating(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/me/library/songs/i.exp" {
+			writeJSON(t, w, map[string]any{"data": []any{
+				map[string]any{"id": "i.exp", "attributes": map[string]any{
+					"durationInMillis": 200000,
+					"contentRating":    "explicit",
+				}},
+			}})
+			return
+		}
+		if r.URL.Path != "/catalog/us/songs" {
+			http.NotFound(w, r)
+			return
+		}
+		song := func(id string, ms int, rating string) map[string]any {
+			attrs := map[string]any{
+				"durationInMillis": ms,
+				"playParams":       map[string]any{"id": id, "kind": "song"},
+			}
+			if rating != "" {
+				attrs["contentRating"] = rating
+			}
+			return map[string]any{"id": id, "attributes": attrs}
+		}
+		writeJSON(t, w, map[string]any{"data": []any{
+			song("clean-exact", 200000, "clean"),
+			song("explicit-near", 200400, "explicit"),
+		}})
+	}))
+	defer srv.Close()
+	p := newTestProvider(t, srv)
+	ctx := t.Context()
+
+	// Explicit library copy must not be swapped for a clean cut even if clean
+	// is marginally closer in duration.
+	got, err := p.EquivalentCatalogSongID(ctx, "i.exp", "old", 200*time.Second, "explicit")
+	if err != nil || got != "explicit-near" {
+		t.Fatalf("explicit preference = %q, %v; want explicit-near", got, err)
+	}
+	// Bare library ID fetches both length and contentRating from /me/library/songs.
+	got, err = p.EquivalentCatalogSongID(ctx, "i.exp", "old", 0, "")
+	if err != nil || got != "explicit-near" {
+		t.Fatalf("bare library explicit preference = %q, %v; want explicit-near", got, err)
+	}
+	// Clean preference picks the clean edition.
+	got, err = p.EquivalentCatalogSongID(ctx, "i.exp", "old", 200*time.Second, "clean")
+	if err != nil || got != "clean-exact" {
+		t.Fatalf("clean preference = %q, %v; want clean-exact", got, err)
 	}
 }
