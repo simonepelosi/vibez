@@ -74,6 +74,9 @@ type Config struct {
 	DiscordRPC *bool `json:"discord_rpc,omitempty"`
 	// DiscordClientID overrides the default Discord application client ID.
 	DiscordClientID string `json:"discord_client_id,omitempty"`
+	// ListeningHistory reports plays to Apple Music so they appear in Recently
+	// Played and shape recommendations (defaults to true; #298).
+	ListeningHistory *bool `json:"listening_history,omitempty"`
 	// VibeBackend selects the Vibe Mode planner backend ("auto", "ollama",
 	// "lmstudio", "llamacpp", "openai", or "keyword"). Defaults to "auto"
 	// (prefers local on-device HTTP runtimes and falls back to KeywordAgent).
@@ -266,6 +269,20 @@ func (c *Config) DiscordRPCEnabled() bool {
 	return true
 }
 
+// ListeningHistoryEnabled reports whether plays are reported to Apple Music
+// (default true).
+func (c *Config) ListeningHistoryEnabled() bool {
+	if c == nil {
+		return true
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	if c.ListeningHistory != nil {
+		return *c.ListeningHistory
+	}
+	return true
+}
+
 // SetVolume updates the in-memory volume field. Call Save to persist it.
 func (c *Config) SetVolume(v float64) {
 	if c == nil {
@@ -389,6 +406,11 @@ func (c *Config) forPersistence() *Config {
 		b := *c.DiscordRPC
 		discordCopy = &b
 	}
+	var historyCopy *bool
+	if c.ListeningHistory != nil {
+		b := *c.ListeningHistory
+		historyCopy = &b
+	}
 	out := &Config{
 		AppleDeveloperToken: c.AppleDeveloperToken,
 		AppleUserToken:      c.AppleUserToken,
@@ -410,6 +432,7 @@ func (c *Config) forPersistence() *Config {
 		HybridPlayback:      c.HybridPlayback,
 		DiscordRPC:          discordCopy,
 		DiscordClientID:     c.DiscordClientID,
+		ListeningHistory:    historyCopy,
 		VibeBackend:         c.VibeBackend,
 		VibePrivacy:         c.VibePrivacy,
 		VibeModel:           c.VibeModel,

@@ -1,0 +1,268 @@
+package playactivity
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/simone-vibes/vibez/internal/player"
+	"github.com/simone-vibes/vibez/internal/provider"
+)
+
+type posted struct {
+	header http.Header
+	body   struct {
+		ClientID  string           `json:"client_id"`
+		EventType string           `json:"event_type"`
+		Data      []map[string]any `json:"data"`
+	}
+}
+
+type rig struct {
+	t   *testing.T
+	r   *Reporter
+	got chan posted
+}
+
+func newRig(t *testing.T, creds Credentials) *rig {
+	t.Helper()
+	got := make(chan posted, 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var p posted
+		p.header = req.Header.Clone()
+		if err := json.Unmarshal(raw, &p.body); err != nil {
+			t.Errorf("bad body: %v", err)
+		}
+		got <- p
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	if creds == nil {
+		creds = func() (string, string, string) { return "dev", "user", "us" }
+	}
+	r := New(creds, nil, nil)
+	r.url = srv.URL
+	t.Cleanup(r.Close)
+	return &rig{t: t, r: r, got: got}
+}
+
+func (g *rig) next() map[string]any {
+	g.t.Helper()
+	select {
+	case p := <-g.got:
+		if p.body.ClientID != "JSCLIENT" || p.body.EventType != "JSPLAY" || len(p.body.Data) != 1 {
+			g.t.Fatalf("envelope = %+v", p.body)
+		}
+		if p.header.Get("Authorization") != "Bearer dev" || p.header.Get("media-user-token") != "user" {
+			g.t.Errorf("auth headers = %v", p.header)
+		}
+		return p.body.Data[0]
+	case <-time.After(3 * time.Second):
+		g.t.Fatal("timed out waiting for a play activity event")
+		return nil
+	}
+}
+
+func (g *rig) none() {
+	g.t.Helper()
+	select {
+	case p := <-g.got:
+		g.t.Fatalf("unexpected event: %+v", p.body.Data)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func track(id string) *provider.Track {
+	return &provider.Track{ID: id, CatalogID: "1001", Title: "T" + id, Artist: "A", Duration: 200 * time.Second}
+}
+
+func num(t *testing.T, m map[string]any, key string) int {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("%s = %v (%T), want a number", key, m[key], m[key])
+	}
+	return int(v)
+}
+
+func TestStartPauseResumeAndChange(t *testing.T) {
+	g := newRig(t, nil)
+
+	g.r.Update(player.State{Track: track("i.a"), Playing: true})
+	start := g.next()
+	if num(t, start, "event-type") != 1 || num(t, start, "source-type") != 10 || num(t, start, "type") != 1 {
+		t.Errorf("start = %v", start)
+	}
+	ids := start["ids"].(map[string]any)
+	if ids["cloud-id"] != "i.a" || ids["subscription-adam-id"] != "1001" {
+		t.Errorf("ids = %v", ids)
+	}
+	if start["store-front"] != "us" || start["developer-token"] != "dev" || start["user-token"] != "user" {
+		t.Errorf("start identity fields = %v", start)
+	}
+	if num(t, start, "media-duration-in-milliseconds") != 200000 {
+		t.Errorf("duration = %v", start["media-duration-in-milliseconds"])
+	}
+	if _, ok := start["end-reason-type"]; ok {
+		t.Error("PLAY_START must not carry an end reason")
+	}
+
+	g.r.Update(player.State{Track: track("i.a"), Playing: false, Position: 42 * time.Second})
+	pause := g.next()
+	if num(t, pause, "event-type") != 0 || num(t, pause, "end-reason-type") != 3 || num(t, pause, "end-position-in-milliseconds") != 42000 {
+		t.Errorf("pause = %v", pause)
+	}
+	if pause["persistent-id"] != start["persistent-id"] {
+		t.Error("one song must keep one persistent ID across pause and resume")
+	}
+
+	g.r.Update(player.State{Track: track("i.a"), Playing: true, Position: 42 * time.Second})
+	resume := g.next()
+	if num(t, resume, "event-type") != 1 || num(t, resume, "start-position-in-milliseconds") != 42000 {
+		t.Errorf("resume = %v", resume)
+	}
+
+	g.r.Update(player.State{Track: track("i.b"), Playing: true, Position: 0})
+	end := g.next()
+	if num(t, end, "event-type") != 0 || num(t, end, "end-reason-type") != 5 {
+		t.Errorf("change end = %v", end)
+	}
+	if end["ids"].(map[string]any)["cloud-id"] != "i.a" {
+		t.Errorf("the end must name the song that ended: %v", end["ids"])
+	}
+	next := g.next()
+	if num(t, next, "event-type") != 1 || next["ids"].(map[string]any)["cloud-id"] != "i.b" {
+		t.Errorf("next start = %v", next)
+	}
+	if next["persistent-id"] == start["persistent-id"] {
+		t.Error("a new song needs a new persistent ID")
+	}
+}
+
+func TestPauseAtTheEndIsANaturalEnd(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("1001"), Playing: true})
+	g.next()
+	g.r.Update(player.State{Track: track("1001"), Playing: false, Position: 199 * time.Second})
+	end := g.next()
+	if num(t, end, "end-reason-type") != 7 {
+		t.Errorf("end = %v, want natural end (7)", end)
+	}
+	if ids := end["ids"].(map[string]any); ids["subscription-adam-id"] != "1001" || ids["cloud-id"] != nil {
+		t.Errorf("catalog song ids = %v", ids)
+	}
+}
+
+func TestBufferingIsNotAPause(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("i.a"), Playing: true})
+	g.next()
+	g.r.Update(player.State{Track: track("i.a"), Playing: false, Loading: true})
+	g.r.Update(player.State{Track: track("i.a"), Playing: true})
+	g.none()
+}
+
+func TestNothingIsReportedUntilPlaying(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("i.a"), Playing: false, Loading: true})
+	g.r.Update(player.State{})
+	g.none()
+}
+
+func TestStopEndsTheSong(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("i.a"), Playing: true})
+	g.next()
+	g.r.Update(player.State{})
+	end := g.next()
+	if num(t, end, "event-type") != 0 || num(t, end, "end-reason-type") != 1 {
+		t.Errorf("end = %v", end)
+	}
+	g.r.Update(player.State{})
+	g.none()
+}
+
+func TestCloseReportsExit(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("i.a"), Playing: true})
+	g.next()
+	g.r.Close()
+	end := g.next()
+	if num(t, end, "end-reason-type") != 17 {
+		t.Errorf("end = %v, want exited application (17)", end)
+	}
+	// Updates after Close must neither panic nor send.
+	g.r.Update(player.State{Track: track("i.b"), Playing: true})
+	g.none()
+}
+
+func TestPlayModeFollowsState(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("i.a"), Playing: true, RepeatMode: player.RepeatModeAll, ShuffleMode: true})
+	pm := g.next()["play-mode"].(map[string]any)
+	if pm["repeat-play-mode"] != float64(3) || pm["shuffle-play-mode"] != float64(2) {
+		t.Errorf("play-mode = %v", pm)
+	}
+}
+
+func TestSignedOutSendsNothing(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	r := New(func() (string, string, string) { return "dev", "", "us" }, nil, func(s string) {
+		mu.Lock()
+		logs = append(logs, s)
+		mu.Unlock()
+	})
+	hit := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit <- struct{}{} }))
+	defer srv.Close()
+	r.url = srv.URL
+	r.Update(player.State{Track: track("i.a"), Playing: true})
+	r.Close()
+	select {
+	case <-hit:
+		t.Fatal("a request was sent without a user token")
+	default:
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) == 0 {
+		t.Error("the failure should be logged")
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	other := make(chan struct{}, 1)
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { other <- struct{}{} }))
+	defer elsewhere.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, elsewhere.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var logs []string
+	r := New(func() (string, string, string) { return "dev", "user", "us" }, nil, func(s string) {
+		mu.Lock()
+		logs = append(logs, s)
+		mu.Unlock()
+	})
+	r.url = srv.URL
+	r.Update(player.State{Track: track("i.a"), Playing: true})
+	r.Close()
+	select {
+	case <-other:
+		t.Fatal("the tokens followed a redirect to another host")
+	default:
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) == 0 {
+		t.Error("a non-2xx answer should be logged")
+	}
+}
