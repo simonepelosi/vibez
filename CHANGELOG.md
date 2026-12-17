@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.8] — 2026-12-17
+
+### Fixed
+- **Withdrawn library songs silently skipped on playback (#303, #304)** — when Apple re-issues a release under new catalog IDs, library entries keep the old `playParams.catalogId` and fail `webPlayback` with `failureType 3076`. `vibez` now resolves the current playable catalog equivalent via `/v1/catalog/{sf}/songs?filter[equivalents]={old}` (guarded by `±5s` duration matching, preferring matching `ContentRating` and closest duration), retries once, caches working replacements for the session (cleared on re-login), and backfills metadata for tracks queued by library ID alone. `webPlayback` unavailability errors now also surface sanitized `failureType` and `customerMessage` details in debug logs (fixes #297, thanks to `@squirrelchew` for the report and `@ianswope` for the investigation and fix).
+- **Shuffle mode repeating tracks and never ending a pass (#300)** — tracks which songs have played in the current shuffle pass so each track plays once per pass without repeating or re-picking the current track; stops at the end of the queue when repeat is off, and opens a fresh pass under repeat-all without replaying the last track first (thanks to `@ianswope`).
+- **Starting a collection with shuffle on always playing track 1 first (#299)** — when opening a playlist, album, search result, or feed item from the top with shuffle enabled, moves a random track to the front of the queue before handing it to the player while leaving explicit mid-list selections and radio stations untouched (fixes #296, thanks to `@ThatAlphaPigeon` for the report and `@ianswope` for the fix).
+
+### Security
+- **Go 1.26.12 minimum toolchain (#301)** — requires Go `1.26.12` to fix reachable `net/http` standard-library CVEs (`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`; thanks to `@ianswope`).
+
+### Documentation
+- **Release download verification guide (#302)** — adds `checksums.txt` (`sha256sum` / `shasum` / `Get-FileHash`) and GitHub build provenance attestation (`gh attestation verify`) instructions to `README.md` (refs #241, thanks to `@ianswope`).
+
 ## [2.3.7] — 2026-12-07
 
 ### Fixed
