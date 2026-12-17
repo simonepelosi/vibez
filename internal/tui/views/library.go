@@ -513,7 +513,7 @@ func (m *LibraryModel) playTracksFromSelection() tea.Cmd {
 	}
 	first := allTracks[0]
 	tracks := append([]provider.Track{}, allTracks...)
-	return func() tea.Msg { return PlayTracksMsg{IDs: ids, Tracks: tracks, Track: &first} }
+	return func() tea.Msg { return PlayTracksMsg{IDs: ids, Tracks: tracks, Track: &first, FromTop: idx == 0} }
 }
 
 func (m *LibraryModel) queueTracksFromSelection(playNext bool) tea.Cmd {

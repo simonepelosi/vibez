@@ -24,6 +24,9 @@ type PlayTracksMsg struct {
 	Track      *provider.Track  // first track, for instant UI update (may be nil)
 	PlaylistID string           // non-empty → use SetPlaylist
 	StartIdx   int              // start position within the playlist
+	// FromTop marks a whole collection started from its first track. With
+	// shuffle on, the TUI picks a random first track instead.
+	FromTop bool
 }
 
 // QueueTracksMsg is emitted when the user appends library tracks without
