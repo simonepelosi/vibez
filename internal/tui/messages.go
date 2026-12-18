@@ -47,9 +47,6 @@ type EngineReadyMsg struct {
 	Player   player.Player
 	Provider provider.Provider
 	Backend  string // human-readable backend description, shown in the debug log
-	// SetContainer records the album, playlist or station queued tracks came
-	// from, for play activity reporting. May be nil.
-	SetContainer func(ids []string, c provider.Container)
 }
 
 // InitErrMsg is sent when initialization fails fatally.

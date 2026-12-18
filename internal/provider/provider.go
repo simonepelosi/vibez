@@ -21,6 +21,8 @@ func (p ArtworkPalette) HasColors() bool {
 }
 
 type Track struct {
+	// Container belongs to this queue entry, even when another entry has the same ID.
+	Container  Container `json:"-"`
 	ID         string
 	CatalogID  string // catalog ID for playback; set for library tracks where ID is "i.XXXXX"
 	Title      string

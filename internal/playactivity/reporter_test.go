@@ -285,10 +285,11 @@ func TestContainerIsReported(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newRig(t, nil)
-			g.r.SetContainer([]string{"1001", "1002"}, tc.c)
-			g.r.Update(player.State{Track: track("1001"), Playing: true})
+			song := track("1001")
+			song.Container = tc.c
+			g.r.Update(player.State{Track: song, Playing: true})
 			start := g.next()
-			g.r.Update(player.State{Track: track("1001"), Playing: false, Position: 10 * time.Second})
+			g.r.Update(player.State{Track: song, Playing: false, Position: 10 * time.Second})
 			end := g.next()
 			for _, ev := range []map[string]any{start, end} {
 				if num(t, ev, "container-type") != tc.typ || ev["feature-name"] != tc.feature {
@@ -310,9 +311,6 @@ func TestContainerIsReported(t *testing.T) {
 
 func TestTrackQueuedOnItsOwnHasNoContainer(t *testing.T) {
 	g := newRig(t, nil)
-	g.r.SetContainer([]string{"1001"}, provider.Container{Kind: "album", ID: "555"})
-	// The same song queued again by itself, say from search.
-	g.r.SetContainer([]string{"1001"}, provider.Container{})
 	g.r.Update(player.State{Track: track("1001"), Playing: true})
 	start := g.next()
 	if num(t, start, "container-type") != 0 || start["feature-name"] != "music_kit-integration" {
@@ -325,13 +323,14 @@ func TestTrackQueuedOnItsOwnHasNoContainer(t *testing.T) {
 
 func TestContainerIsFixedWhenTheSongStarts(t *testing.T) {
 	g := newRig(t, nil)
-	g.r.SetContainer([]string{"1001"}, provider.Container{Kind: "album", ID: "555"})
-	g.r.Update(player.State{Track: track("1001"), Playing: true})
+	song := track("1001")
+	song.Container = provider.Container{Kind: "album", ID: "555"}
+	g.r.Update(player.State{Track: song, Playing: true})
 	g.next()
 	// Queuing the playing song again from elsewhere must not change the
 	// container its current play is reported under.
-	g.r.SetContainer([]string{"1001"}, provider.Container{Kind: "playlist", ID: "pl.x"})
-	g.r.Update(player.State{Track: track("1001"), Playing: false, Position: 10 * time.Second})
+	song.Container = provider.Container{Kind: "playlist", ID: "pl.x"}
+	g.r.Update(player.State{Track: song, Playing: false, Position: 10 * time.Second})
 	end := g.next()
 	if num(t, end, "container-type") != 3 {
 		t.Errorf("end container-type = %v, want album (3)", end["container-type"])

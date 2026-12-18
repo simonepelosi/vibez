@@ -42,9 +42,6 @@ const (
 	requestTimeout = 10 * time.Second
 	closeTimeout   = 3 * time.Second
 	maxErrorBody   = 512
-	// maxContainers bounds the track-to-container map. Past it the map starts
-	// over, which only costs the container of songs queued long ago.
-	maxContainers = 10000
 	// naturalEndSlack is how close to the end of a song a stop must be to count
 	// as the song finishing rather than being cut short.
 	naturalEndSlack = 3 * time.Second
@@ -109,10 +106,9 @@ type Reporter struct {
 	url    string
 	logFn  func(string)
 
-	mu         sync.Mutex
-	cur        *session
-	closed     bool
-	containers map[string]provider.Container
+	mu     sync.Mutex
+	cur    *session
+	closed bool
 
 	queue    chan event
 	done     chan struct{}
@@ -163,8 +159,6 @@ func New(creds Credentials, client *http.Client, logFn func(string)) *Reporter {
 		logFn:  logFn,
 		queue:  make(chan event, queueSize),
 		done:   make(chan struct{}),
-
-		containers: map[string]provider.Container{},
 	}
 	go r.run()
 	return r
@@ -173,25 +167,6 @@ func New(creds Credentials, client *http.Client, logFn func(string)) *Reporter {
 func (r *Reporter) log(msg string) {
 	if r.logFn != nil {
 		r.logFn(msg)
-	}
-}
-
-// SetContainer records the album, playlist or station the tracks with the
-// given IDs were queued from, so their plays are reported under it. A zero
-// Container records that they were queued on their own. Call it with the IDs
-// passed to the player every time tracks are queued.
-func (r *Reporter) SetContainer(ids []string, c provider.Container) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.containers)+len(ids) > maxContainers {
-		r.containers = map[string]provider.Container{}
-	}
-	for _, id := range ids {
-		if c == (provider.Container{}) {
-			delete(r.containers, id)
-		} else {
-			r.containers[id] = c
-		}
 	}
 }
 
@@ -224,7 +199,7 @@ func (r *Reporter) Update(st player.State) {
 			id:         id,
 			track:      *st.Track,
 			persistent: newPersistentID(),
-			container:  r.containers[id],
+			container:  st.Track.Container,
 		}
 		r.startLocked(st)
 		return
