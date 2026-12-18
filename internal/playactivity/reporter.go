@@ -98,6 +98,7 @@ type Reporter struct {
 
 // session is the song currently being tracked.
 type session struct {
+	playID     uint64
 	id         string
 	track      provider.Track
 	startPos   time.Duration // position the current play segment began at
@@ -163,7 +164,7 @@ func (r *Reporter) Update(st player.State) {
 	}
 	id := st.Track.ID
 
-	if r.cur != nil && r.cur.id != id {
+	if r.cur != nil && (r.cur.id != id || r.cur.playID != st.PlayID) {
 		r.endLocked(st, endDifferentItemSelected)
 	}
 	// A state that is only buffering says nothing about playing or pausing.
@@ -175,6 +176,7 @@ func (r *Reporter) Update(st player.State) {
 			return
 		}
 		r.cur = &session{
+			playID:     st.PlayID,
 			id:         id,
 			track:      *st.Track,
 			persistent: newPersistentID(),
