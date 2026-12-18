@@ -35,6 +35,9 @@ func DefaultEQBands() []EQBand {
 }
 
 type State struct {
+	// PlayID changes on a new play, including repeats of the same track.
+	// Seeks and resumes keep it. Players without this signal leave it zero.
+	PlayID      uint64
 	Track       *provider.Track
 	Playing     bool
 	Loading     bool // true when MusicKit playbackState is loading/buffering

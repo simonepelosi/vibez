@@ -144,6 +144,35 @@ func TestStartPauseResumeAndChange(t *testing.T) {
 	}
 }
 
+func TestRepeatedTrackStartsNewPlay(t *testing.T) {
+	r := &Reporter{queue: make(chan event, 8)}
+	st := player.State{Track: track("1001"), Playing: true, PlayID: 1, RepeatMode: player.RepeatModeOne}
+	r.Update(st)
+	start := <-r.queue
+	st.Position = 199 * time.Second
+	r.Update(st)
+	st.Position = 0
+	r.Update(st)
+	if len(r.queue) != 0 {
+		t.Fatal("seeking back started another play")
+	}
+
+	// Simulate the next gapless transition without waiting for the song.
+	r.cur.resumeAt = time.Now().Add(-st.Track.Duration)
+	st.PlayID++
+	r.Update(st)
+	if len(r.queue) != 2 {
+		t.Fatalf("repeat emitted %d events, want end and start", len(r.queue))
+	}
+	end, next := <-r.queue, <-r.queue
+	if end.typ != eventPlayEnd || end.endReason != endNaturalEndOfTrack || end.endPos != st.Track.Duration || end.persist != start.persist {
+		t.Fatalf("first play ended incorrectly: %+v", end)
+	}
+	if next.typ != eventPlayStart || next.persist == start.persist || next.startPos != 0 {
+		t.Fatalf("repeat did not start independently: %+v", next)
+	}
+}
+
 func TestPauseAtTheEndIsANaturalEnd(t *testing.T) {
 	g := newRig(t, nil)
 	g.r.Update(player.State{Track: track("1001"), Playing: true})
