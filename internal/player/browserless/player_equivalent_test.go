@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/simone-vibes/vibez/internal/config"
+	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/player/browserless/license"
 	"github.com/simone-vibes/vibez/internal/provider"
 	"github.com/simone-vibes/vibez/internal/provider/apple"
@@ -231,5 +232,45 @@ func TestPrepareTrackWith_CachesWorkingReplacementAndClearsOnReset(t *testing.T)
 	}
 	if lookups != 2 {
 		t.Fatalf("post-reset lookups = %d, want 2", lookups)
+	}
+}
+
+func TestUnavailableStopsAfterOnePass(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		repeat  int
+		shuffle bool
+		start   int
+		want    []string
+	}{
+		{"repeat one", player.RepeatModeOne, false, 0, []string{"123", "456"}},
+		{"repeat all wraps", player.RepeatModeAll, false, 1, []string{"456", "123"}},
+		{"shuffle repeat all", player.RepeatModeAll, true, 0, []string{"123", "456"}},
+		{"no repeat", player.RepeatModeOff, false, 1, []string{"456"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &equivalentRig{}
+			p, _ := r.player(t, provider.Track{ID: "123"})
+			p.queue = append(p.queue, provider.Track{ID: "456"})
+			p.idx = tc.start
+			p.state.RepeatMode = tc.repeat
+			p.state.ShuffleMode = tc.shuffle
+			p.playTrack(p.queue[p.idx])
+			done := make(chan struct{})
+			go func() { p.bgWg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("unavailable queue kept retrying")
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if !slices.Equal(r.played, tc.want) {
+				t.Fatalf("played %v, want %v", r.played, tc.want)
+			}
+			if !p.ended || p.state.Loading || p.state.Playing || p.state.RepeatMode != tc.repeat {
+				t.Fatal("expected stopped queue with repeat preserved")
+			}
+		})
 	}
 }
