@@ -276,12 +276,13 @@ type artistAlbumsMsg struct {
 }
 
 type searchCollectionTracksMsg struct {
-	label    string // album/playlist name for log messages
-	tracks   []provider.Track
-	play     bool // true = replace queue & play; false = append
-	playNext bool
-	err      error
-	authGen  uint64
+	label     string             // album/playlist name for log messages
+	container provider.Container // the album or playlist itself
+	tracks    []provider.Track
+	play      bool // true = replace queue & play; false = append
+	playNext  bool
+	err       error
+	authGen   uint64
 }
 
 // introFrames: logo types out letter-by-letter, then holds for 8 frames.
@@ -1116,6 +1117,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i, t := range msg.tracks {
 			ids[i] = views.PlaybackID(t)
 		}
+		source := provider.Container{Kind: msg.item.Kind, ID: msg.item.ID}
 		if msg.play {
 			if msg.item.Kind == "station" {
 				m.startStationRadio(msg.item.ID, msg.item.Title)
@@ -1130,16 +1132,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queueIDs = ids
 			m.queue.SetTracks(m.queueTracks)
 			m.appendLog(fmt.Sprintf("[feed] playing %q (%d tracks)", msg.item.Title, len(ids)))
-			return m, m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+			return m, m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, source) })
 		}
 		if msg.playNext {
-			return m, m.playNextCmd(msg.item.Title, msg.tracks, ids)
+			return m, m.playNextFromCmd(msg.item.Title, msg.tracks, ids, source)
 		}
 		m.queueTracks = append(m.queueTracks, msg.tracks...)
 		m.queueIDs = append(m.queueIDs, ids...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[feed] queued %q (%d tracks)", msg.item.Title, len(ids)))
-		return m, m.playerCmd(func(p player.Player) error { return p.AppendQueue(ids) })
+		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, ids, source) })
 
 	case views.VibeQueryMsg:
 		// User submitted a vibe description — start async provider search.
@@ -1293,7 +1295,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.player != nil {
-			if err := m.player.AppendQueue(ids); err != nil {
+			if err := appendQueueFrom(m.player, ids, m.radioContainer(msg.radio)); err != nil {
 				if !msg.discovery && !msg.radio {
 					m.vibe.SetResult(0, err)
 				}
@@ -1422,30 +1424,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.playerState.Loading = true
 			m.playerState.Playing = false
 			m.playerState.Position = 0
-			return m, m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+			return m, m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, msg.container) })
 		}
 		if msg.playNext {
 			m.mode = modeNormal
-			return m, m.playNextCmd(msg.label, msg.tracks, ids)
+			return m, m.playNextFromCmd(msg.label, msg.tracks, ids, msg.container)
 		}
 		m.queueTracks = append(m.queueTracks, msg.tracks...)
 		m.queueIDs = append(m.queueIDs, ids...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[search] queued %q (%d tracks)", msg.label, len(ids)))
-		return m, m.playerCmd(func(p player.Player) error { return p.AppendQueue(ids) })
+		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, ids, msg.container) })
 
 	case views.QueueTracksMsg:
 		if len(msg.Tracks) == 0 || len(msg.IDs) == 0 {
 			break
 		}
 		if msg.PlayNext {
-			return m, m.playNextCmd(msg.Label, msg.Tracks, msg.IDs)
+			return m, m.playNextFromCmd(msg.Label, msg.Tracks, msg.IDs, msg.Container)
 		}
 		m.queueTracks = append(m.queueTracks, msg.Tracks...)
 		m.queueIDs = append(m.queueIDs, msg.IDs...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[library] queued %q (%d tracks)", msg.Label, len(msg.IDs)))
-		return m, m.playerCmd(func(p player.Player) error { return p.AppendQueue(msg.IDs) })
+		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, msg.IDs, msg.Container) })
 
 	case views.PlayTracksMsg:
 		if msg.FromTop && msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) {
@@ -1469,11 +1471,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.queueIDs = msg.IDs
 		m.queue.SetTracks(m.queueTracks)
+
 		cmds = append(cmds, m.playerCmd(func(p player.Player) error {
 			if msg.PlaylistID != "" {
 				return p.SetPlaylist(msg.PlaylistID, msg.StartIdx)
 			}
-			return p.SetQueue(msg.IDs)
+			return setQueueFrom(p, msg.IDs, msg.Container)
 		}))
 		m.mode = modeNormal
 		m.activePanel = -1
@@ -2581,7 +2584,7 @@ func (m *Model) fetchSearchCollectionCmd(album *provider.Album, playlist *provid
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			tracks, err := prov.GetAlbumTracks(ctx, snap.ID)
-			return searchCollectionTracksMsg{label: snap.Title, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
+			return searchCollectionTracksMsg{label: snap.Title, container: provider.Container{Kind: "album", ID: snap.ID}, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
 		}
 	}
 	if playlist != nil {
@@ -2601,7 +2604,7 @@ func (m *Model) fetchSearchCollectionCmd(album *provider.Album, playlist *provid
 			} else {
 				tracks, err = prov.GetCatalogPlaylistTracks(ctx, snap.ID)
 			}
-			return searchCollectionTracksMsg{label: snap.Name, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
+			return searchCollectionTracksMsg{label: snap.Name, container: provider.Container{Kind: "playlist", ID: snap.ID}, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
 		}
 	}
 	return nil
@@ -2652,6 +2655,40 @@ func (m *Model) enableRadio(seed provider.Track, refilling bool, logMsg string) 
 	m.radio.triggeredForID = ""
 	m.radio.retries = 0
 	m.appendLog(logMsg)
+}
+
+// Players that report Apple Music activity keep the source on each queue entry.
+type containerQueuer interface {
+	SetQueueFrom([]string, provider.Container) error
+	AppendQueueFrom([]string, provider.Container) error
+}
+
+func setQueueFrom(p player.Player, ids []string, c provider.Container) error {
+	if q, ok := p.(containerQueuer); ok {
+		return q.SetQueueFrom(ids, c)
+	}
+	return p.SetQueue(ids)
+}
+
+func appendQueueFrom(p player.Player, ids []string, c provider.Container) error {
+	if q, ok := p.(containerQueuer); ok {
+		return q.AppendQueueFrom(ids, c)
+	}
+	return p.AppendQueue(ids)
+}
+
+// radioContainer returns the station that radio refills come from, or a zero
+// Container when the refill is not from an Apple Music station.
+func (m *Model) radioContainer(radio bool) provider.Container {
+	if !radio || m.radio.seed == nil || !isStationID(m.radio.seed.ID) {
+		return provider.Container{}
+	}
+	return provider.Container{Kind: "station", ID: m.radio.seed.ID}
+}
+
+// isStationID reports whether id names an Apple Music station.
+func isStationID(id string) bool {
+	return strings.HasPrefix(id, "ra.") || strings.HasPrefix(id, "st.")
 }
 
 // startStationRadio enables continuous station refill using an explicit Apple Music station ID.
@@ -3163,6 +3200,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.playerState.Playing = false
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
+
 			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
 		}
 
@@ -4013,6 +4051,10 @@ func moveToFront[T any](s []T, i int) []T {
 }
 
 func (m *Model) playNextCmd(label string, tracks []provider.Track, ids []string) tea.Cmd {
+	return m.playNextFromCmd(label, tracks, ids, provider.Container{})
+}
+
+func (m *Model) playNextFromCmd(label string, tracks []provider.Track, ids []string, c provider.Container) tea.Cmd {
 	insertIdx := 0
 	if m.playerState.Track != nil {
 		for i, t := range m.queueTracks {
@@ -4033,7 +4075,7 @@ func (m *Model) playNextCmd(label string, tracks []provider.Track, ids []string)
 		m.playerState.Position = 0
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[queue] play now: %s", label))
-		return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+		return m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, c) })
 	}
 
 	if insertIdx > origLen {
@@ -4051,7 +4093,7 @@ func (m *Model) playNextCmd(label string, tracks []provider.Track, ids []string)
 		if nq, ok := p.(player.NextQueuer); ok {
 			return nq.PlayNext(ids)
 		}
-		if err := p.AppendQueue(ids); err != nil {
+		if err := appendQueueFrom(p, ids, c); err != nil {
 			return err
 		}
 		for i := range len(ids) {

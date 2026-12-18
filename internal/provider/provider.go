@@ -21,6 +21,8 @@ func (p ArtworkPalette) HasColors() bool {
 }
 
 type Track struct {
+	// Container belongs to this queue entry, even when another entry has the same ID.
+	Container  Container `json:"-"`
 	ID         string
 	CatalogID  string // catalog ID for playback; set for library tracks where ID is "i.XXXXX"
 	Title      string
@@ -107,6 +109,13 @@ type RecommendationItem struct {
 	Kind     string // "album", "playlist", or "station"
 	Title    string
 	Subtitle string // artist name for albums; curator/description for playlists and stations
+}
+
+// Container is the album, playlist or station a track was queued from. The
+// zero value means the track was queued on its own.
+type Container struct {
+	Kind string // "album", "playlist" or "station"
+	ID   string
 }
 
 // RecommendationGroup is a titled set of recommended albums, playlists, or stations.
