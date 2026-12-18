@@ -480,9 +480,9 @@ func (m *LibraryModel) openSelectedItem() (*LibraryModel, tea.Cmd) {
 func (m *LibraryModel) queueSelectedItem(playNext bool) (*LibraryModel, tea.Cmd) {
 	switch item := m.list.SelectedItem().(type) {
 	case albumItem:
-		return m, queueTracksCmd(item.group.title, item.group.tracks, playNext)
+		return m, queueTracksCmd(item.group.title, item.group.tracks, playNext, provider.Container{})
 	case artistItem:
-		return m, queueTracksCmd(item.group.title, item.group.tracks, playNext)
+		return m, queueTracksCmd(item.group.title, item.group.tracks, playNext, provider.Container{})
 	case playlistItem:
 		pl := provider.Playlist(item)
 		m.drillPlaylist = pl
@@ -513,7 +513,10 @@ func (m *LibraryModel) playTracksFromSelection() tea.Cmd {
 	}
 	first := allTracks[0]
 	tracks := append([]provider.Track{}, allTracks...)
-	return func() tea.Msg { return PlayTracksMsg{IDs: ids, Tracks: tracks, Track: &first, FromTop: idx == 0} }
+	container := m.drillContainer()
+	return func() tea.Msg {
+		return PlayTracksMsg{IDs: ids, Tracks: tracks, Track: &first, FromTop: idx == 0, Container: container}
+	}
 }
 
 func (m *LibraryModel) queueTracksFromSelection(playNext bool) tea.Cmd {
@@ -525,12 +528,22 @@ func (m *LibraryModel) queueTracksFromSelection(playNext bool) tea.Cmd {
 		return nil
 	}
 	if m.tracksBackPane == paneSections && m.drillTitle == "Songs" {
-		return queueTracksCmd(m.drillTracks[idx].Title, m.drillTracks[idx:idx+1], playNext)
+		return queueTracksCmd(m.drillTracks[idx].Title, m.drillTracks[idx:idx+1], playNext, provider.Container{})
 	}
-	return queueTracksCmd(m.drillTitle, m.drillTracks[idx:], playNext)
+	return queueTracksCmd(m.drillTitle, m.drillTracks[idx:], playNext, m.drillContainer())
 }
 
-func queueTracksCmd(label string, tracks []provider.Track, playNext bool) tea.Cmd {
+// drillContainer returns the playlist the track pane shows, or a zero
+// Container for an album or artist grouped from library songs, which carry no
+// album ID.
+func (m *LibraryModel) drillContainer() provider.Container {
+	if m.drillPlaylist.ID == "" {
+		return provider.Container{}
+	}
+	return provider.Container{Kind: "playlist", ID: m.drillPlaylist.ID}
+}
+
+func queueTracksCmd(label string, tracks []provider.Track, playNext bool, container provider.Container) tea.Cmd {
 	if len(tracks) == 0 {
 		return nil
 	}
@@ -539,7 +552,9 @@ func queueTracksCmd(label string, tracks []provider.Track, playNext bool) tea.Cm
 	for i, track := range queued {
 		ids[i] = PlaybackID(track)
 	}
-	return func() tea.Msg { return QueueTracksMsg{IDs: ids, Tracks: queued, Label: label, PlayNext: playNext} }
+	return func() tea.Msg {
+		return QueueTracksMsg{IDs: ids, Tracks: queued, Label: label, PlayNext: playNext, Container: container}
+	}
 }
 
 func (m *LibraryModel) showSections() {

@@ -542,13 +542,15 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		// Last.fm scrobbler & Discord RPC integration
 		startLastfmScrobbler(cfg, blPlayer, debugLog)
 		stopRPC = startDiscordRPC(cfg, blPlayer, debugLog)
-		stopActivity = startPlayActivity(cfg, blPlayer, debugLog)
+		var setContainer func([]string, provider.Container)
+		stopActivity, setContainer = startPlayActivity(cfg, blPlayer, debugLog)
 
 		backendLabel := browserlessBackendLabel(audioBitrateKbps)
 		prog.Send(tui.EngineReadyMsg{
-			Player:   blPlayer,
-			Provider: prov,
-			Backend:  backendLabel,
+			Player:       blPlayer,
+			Provider:     prov,
+			Backend:      backendLabel,
+			SetContainer: setContainer,
 		})
 	}()
 

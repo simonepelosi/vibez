@@ -276,12 +276,13 @@ type artistAlbumsMsg struct {
 }
 
 type searchCollectionTracksMsg struct {
-	label    string // album/playlist name for log messages
-	tracks   []provider.Track
-	play     bool // true = replace queue & play; false = append
-	playNext bool
-	err      error
-	authGen  uint64
+	label     string             // album/playlist name for log messages
+	container provider.Container // the album or playlist itself
+	tracks    []provider.Track
+	play      bool // true = replace queue & play; false = append
+	playNext  bool
+	err       error
+	authGen   uint64
 }
 
 // introFrames: logo types out letter-by-letter, then holds for 8 frames.
@@ -351,6 +352,9 @@ type Model struct {
 	cfg      *config.Config
 	provider provider.Provider
 	player   player.Player
+	// setContainer records the album, playlist or station queued tracks came
+	// from, for play activity reporting (#298). May be nil.
+	setContainer func(ids []string, c provider.Container)
 
 	width, height int
 
@@ -1116,6 +1120,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i, t := range msg.tracks {
 			ids[i] = views.PlaybackID(t)
 		}
+		m.noteContainer(ids, provider.Container{Kind: msg.item.Kind, ID: msg.item.ID})
 		if msg.play {
 			if msg.item.Kind == "station" {
 				m.startStationRadio(msg.item.ID, msg.item.Title)
@@ -1247,6 +1252,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i, t := range tracks {
 			ids[i] = views.PlaybackID(t)
 		}
+		m.noteContainer(ids, m.radioContainer(msg.radio))
 		if msg.backend != "" {
 			m.vibe.SetBackend(msg.backend)
 		}
@@ -1413,6 +1419,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i, t := range msg.tracks {
 			ids[i] = views.PlaybackID(t)
 		}
+		m.noteContainer(ids, msg.container)
 		if msg.play {
 			m.queueTracks, ids = m.shuffleFirst(msg.tracks, ids)
 			m.queueIDs = ids
@@ -1438,6 +1445,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.Tracks) == 0 || len(msg.IDs) == 0 {
 			break
 		}
+		m.noteContainer(msg.IDs, msg.Container)
 		if msg.PlayNext {
 			return m, m.playNextCmd(msg.Label, msg.Tracks, msg.IDs)
 		}
@@ -1469,6 +1477,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.queueIDs = msg.IDs
 		m.queue.SetTracks(m.queueTracks)
+		m.noteContainer(msg.IDs, msg.Container)
 		cmds = append(cmds, m.playerCmd(func(p player.Player) error {
 			if msg.PlaylistID != "" {
 				return p.SetPlaylist(msg.PlaylistID, msg.StartIdx)
@@ -1488,6 +1497,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case EngineReadyMsg:
 		m.player = msg.Player
 		m.provider = msg.Provider
+		m.setContainer = msg.SetContainer
 		m.stateCh = msg.Player.Subscribe()
 		m.library.m = views.NewLibrary(msg.Provider)
 		// Re-apply the window size that was stored from the earlier WindowSizeMsg,
@@ -1740,6 +1750,7 @@ func (m *Model) handleSearchKey(k string, msg tea.KeyPressMsg) tea.Cmd {
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
 			m.mode = modeNormal
+			m.noteContainer(m.queueIDs, provider.Container{})
 			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
 		}
 		// Album: fetch all tracks then play.
@@ -1761,6 +1772,7 @@ func (m *Model) handleSearchKey(k string, msg tea.KeyPressMsg) tea.Cmd {
 			m.queueTracks = append(m.queueTracks, tc)
 			m.queueIDs = append(m.queueIDs, views.PlaybackID(tc))
 			m.queue.SetTracks(m.queueTracks)
+			m.noteContainer([]string{views.PlaybackID(tc)}, provider.Container{})
 			return m.playerCmd(func(p player.Player) error { return p.AppendQueue([]string{views.PlaybackID(tc)}) })
 		}
 		// Album: fetch all tracks then add to queue.
@@ -2581,7 +2593,7 @@ func (m *Model) fetchSearchCollectionCmd(album *provider.Album, playlist *provid
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			tracks, err := prov.GetAlbumTracks(ctx, snap.ID)
-			return searchCollectionTracksMsg{label: snap.Title, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
+			return searchCollectionTracksMsg{label: snap.Title, container: provider.Container{Kind: "album", ID: snap.ID}, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
 		}
 	}
 	if playlist != nil {
@@ -2601,7 +2613,7 @@ func (m *Model) fetchSearchCollectionCmd(album *provider.Album, playlist *provid
 			} else {
 				tracks, err = prov.GetCatalogPlaylistTracks(ctx, snap.ID)
 			}
-			return searchCollectionTracksMsg{label: snap.Name, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
+			return searchCollectionTracksMsg{label: snap.Name, container: provider.Container{Kind: "playlist", ID: snap.ID}, tracks: tracks, play: play, playNext: playNext, err: err, authGen: authGen}
 		}
 	}
 	return nil
@@ -2652,6 +2664,29 @@ func (m *Model) enableRadio(seed provider.Track, refilling bool, logMsg string) 
 	m.radio.triggeredForID = ""
 	m.radio.retries = 0
 	m.appendLog(logMsg)
+}
+
+// noteContainer records the album, playlist or station the tracks with ids
+// were queued from, so Apple Music files their plays under it (#298). Pass a
+// zero Container for tracks queued on their own.
+func (m *Model) noteContainer(ids []string, c provider.Container) {
+	if m.setContainer != nil {
+		m.setContainer(ids, c)
+	}
+}
+
+// radioContainer returns the station that radio refills come from, or a zero
+// Container when the refill is not from an Apple Music station.
+func (m *Model) radioContainer(radio bool) provider.Container {
+	if !radio || m.radio.seed == nil || !isStationID(m.radio.seed.ID) {
+		return provider.Container{}
+	}
+	return provider.Container{Kind: "station", ID: m.radio.seed.ID}
+}
+
+// isStationID reports whether id names an Apple Music station.
+func isStationID(id string) bool {
+	return strings.HasPrefix(id, "ra.") || strings.HasPrefix(id, "st.")
 }
 
 // startStationRadio enables continuous station refill using an explicit Apple Music station ID.
@@ -3163,6 +3198,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.playerState.Playing = false
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
+			m.noteContainer(m.queueIDs, provider.Container{})
 			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
 		}
 
@@ -3173,6 +3209,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.queueTracks = append(m.queueTracks, tc)
 			m.queueIDs = append(m.queueIDs, views.PlaybackID(tc))
 			m.queue.SetTracks(m.queueTracks)
+			m.noteContainer([]string{views.PlaybackID(tc)}, provider.Container{})
 			return m.playerCmd(func(p player.Player) error { return p.AppendQueue([]string{views.PlaybackID(tc)}) })
 		}
 

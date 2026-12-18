@@ -109,6 +109,13 @@ type RecommendationItem struct {
 	Subtitle string // artist name for albums; curator/description for playlists and stations
 }
 
+// Container is the album, playlist or station a track was queued from. The
+// zero value means the track was queued on its own.
+type Container struct {
+	Kind string // "album", "playlist" or "station"
+	ID   string
+}
+
 // RecommendationGroup is a titled set of recommended albums, playlists, or stations.
 type RecommendationGroup struct {
 	Title string

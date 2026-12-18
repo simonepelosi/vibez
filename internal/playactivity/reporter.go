@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,9 @@ const (
 	requestTimeout = 10 * time.Second
 	closeTimeout   = 3 * time.Second
 	maxErrorBody   = 512
+	// maxContainers bounds the track-to-container map. Past it the map starts
+	// over, which only costs the container of songs queued long ago.
+	maxContainers = 10000
 	// naturalEndSlack is how close to the end of a song a stop must be to count
 	// as the song finishing rather than being cut short.
 	naturalEndSlack = 3 * time.Second
@@ -61,6 +66,23 @@ const (
 	endDifferentItemSelected = 5
 	endNaturalEndOfTrack     = 7
 	endExitedApplication     = 17
+)
+
+// Container types, as MusicKit JS names them.
+const (
+	containerUnknown  = 0
+	containerRadio    = 1
+	containerPlaylist = 2
+	containerAlbum    = 3
+)
+
+// Feature names. MusicKit JS reports the kind of container a play started
+// from, and music_kit-integration when there is none.
+const (
+	featureMusicKit = "music_kit-integration"
+	featureAlbum    = "album"
+	featurePlaylist = "playlist"
+	featureStation  = "station"
 )
 
 // Field values, as MusicKit JS names them.
@@ -87,9 +109,10 @@ type Reporter struct {
 	url    string
 	logFn  func(string)
 
-	mu     sync.Mutex
-	cur    *session
-	closed bool
+	mu         sync.Mutex
+	cur        *session
+	closed     bool
+	containers map[string]provider.Container
 
 	queue    chan event
 	done     chan struct{}
@@ -106,6 +129,7 @@ type session struct {
 	persistent string
 	repeat     int
 	shuffle    bool
+	container  provider.Container
 }
 
 type event struct {
@@ -118,6 +142,7 @@ type event struct {
 	endReason int
 	repeat    int
 	shuffle   bool
+	container provider.Container
 }
 
 // New returns a Reporter and starts its sender. Pass nil client to use a
@@ -138,6 +163,8 @@ func New(creds Credentials, client *http.Client, logFn func(string)) *Reporter {
 		logFn:  logFn,
 		queue:  make(chan event, queueSize),
 		done:   make(chan struct{}),
+
+		containers: map[string]provider.Container{},
 	}
 	go r.run()
 	return r
@@ -146,6 +173,25 @@ func New(creds Credentials, client *http.Client, logFn func(string)) *Reporter {
 func (r *Reporter) log(msg string) {
 	if r.logFn != nil {
 		r.logFn(msg)
+	}
+}
+
+// SetContainer records the album, playlist or station the tracks with the
+// given IDs were queued from, so their plays are reported under it. A zero
+// Container records that they were queued on their own. Call it with the IDs
+// passed to the player every time tracks are queued.
+func (r *Reporter) SetContainer(ids []string, c provider.Container) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.containers)+len(ids) > maxContainers {
+		r.containers = map[string]provider.Container{}
+	}
+	for _, id := range ids {
+		if c == (provider.Container{}) {
+			delete(r.containers, id)
+		} else {
+			r.containers[id] = c
+		}
 	}
 }
 
@@ -178,6 +224,7 @@ func (r *Reporter) Update(st player.State) {
 			id:         id,
 			track:      *st.Track,
 			persistent: newPersistentID(),
+			container:  r.containers[id],
 		}
 		r.startLocked(st)
 		return
@@ -201,13 +248,14 @@ func (r *Reporter) startLocked(st player.State) {
 	s.resumeAt = time.Now()
 	s.repeat, s.shuffle = st.RepeatMode, st.ShuffleMode
 	r.enqueue(event{
-		typ:      eventPlayStart,
-		at:       s.resumeAt,
-		track:    s.track,
-		persist:  s.persistent,
-		startPos: s.startPos,
-		repeat:   s.repeat,
-		shuffle:  s.shuffle,
+		typ:       eventPlayStart,
+		at:        s.resumeAt,
+		track:     s.track,
+		persist:   s.persistent,
+		startPos:  s.startPos,
+		repeat:    s.repeat,
+		shuffle:   s.shuffle,
+		container: s.container,
 	})
 }
 
@@ -240,6 +288,7 @@ func (r *Reporter) stopSegmentLocked(st player.State, reason int, usePosition bo
 		endReason: reason,
 		repeat:    s.repeat,
 		shuffle:   s.shuffle,
+		container: s.container,
 	})
 }
 
@@ -360,8 +409,8 @@ func buildData(e event, dev, user, storefront string, now time.Time) map[string]
 		"type":                           itemTypeITunesStoreContent,
 		"media-type":                     mediaTypeAudio,
 		"source-type":                    sourceTypeMusicKit,
-		"feature-name":                   "music_kit-integration",
-		"container-type":                 0,
+		"feature-name":                   featureName(e.container),
+		"container-type":                 containerType(e.container),
 		"ids":                            buildIDs(e.track),
 		"persistent-id":                  e.persist,
 		"media-duration-in-milliseconds": e.track.Duration.Milliseconds(),
@@ -379,6 +428,9 @@ func buildData(e event, dev, user, storefront string, now time.Time) map[string]
 			"shuffle-play-mode": shuffleMode(e.shuffle),
 			"auto-play-mode":    autoplayOff,
 		},
+	}
+	if ids := buildContainerIDs(e.container); len(ids) > 0 {
+		d["container-ids"] = ids
 	}
 	if e.typ == eventPlayStart {
 		d["event-reason-hint-type"] = 0
@@ -405,6 +457,70 @@ func buildIDs(t provider.Track) map[string]any {
 		ids["subscription-adam-id"] = t.ID
 	}
 	return ids
+}
+
+// libraryID matches IDs of items in the user's library, the way MusicKit JS
+// tells them from catalog IDs.
+var libraryID = regexp.MustCompile(`^[ailp]\.[a-zA-Z0-9]+$`)
+
+// personalStation matches the IDs of personal stations, such as the user's own.
+var personalStation = regexp.MustCompile(`^st\.([0-9]+)$`)
+
+func containerType(c provider.Container) int {
+	if c.ID == "" {
+		return containerUnknown
+	}
+	switch c.Kind {
+	case "album":
+		return containerAlbum
+	case "playlist":
+		return containerPlaylist
+	case "station":
+		return containerRadio
+	default:
+		return containerUnknown
+	}
+}
+
+func featureName(c provider.Container) string {
+	switch containerType(c) {
+	case containerAlbum:
+		return featureAlbum
+	case containerPlaylist:
+		return featurePlaylist
+	case containerRadio:
+		return featureStation
+	default:
+		return featureMusicKit
+	}
+}
+
+// buildContainerIDs names the container the way MusicKit JS does: library
+// albums and playlists by their library ID, catalog ones by their catalog ID.
+func buildContainerIDs(c provider.Container) map[string]any {
+	library := libraryID.MatchString(c.ID)
+	switch containerType(c) {
+	case containerAlbum:
+		if library {
+			return map[string]any{"cloud-album-id": c.ID}
+		}
+		return map[string]any{"album-adam-id": c.ID}
+	case containerPlaylist:
+		if library {
+			return map[string]any{"universal-library-id": c.ID}
+		}
+		return map[string]any{"global-playlist-id": c.ID}
+	case containerRadio:
+		ids := map[string]any{"station-id": c.ID}
+		if m := personalStation.FindStringSubmatch(c.ID); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				ids["station-personalized-id"] = n
+			}
+		}
+		return ids
+	default:
+		return nil
+	}
 }
 
 func repeatMode(m int) int {
