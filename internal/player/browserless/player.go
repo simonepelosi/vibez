@@ -736,6 +736,7 @@ func (p *Player) handleStreamStart(uri string) {
 	}
 	p.state.Track = &tCopy
 	p.state.Loading = false
+	p.state.PlayID++
 	p.state.Playing = true
 	p.state.Position = 0
 	p.state.Error = ""
@@ -1030,6 +1031,9 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 					p.seekOffset = 0
 					p.ended = false
 					p.state.Loading = false
+					if resumePos == 0 {
+						p.state.PlayID++
+					}
 					p.state.Playing = true
 					shouldSeek := resumePos > 0 && (t.Duration == 0 || resumePos < t.Duration-2*time.Second)
 					if shouldSeek {
@@ -1174,6 +1178,9 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 		p.state.Position = seekOff
 		p.ended = false
 		p.state.Loading = false
+		if resumePos == 0 {
+			p.state.PlayID++
+		}
 		p.state.Playing = true
 		if duration > 0 && p.state.Track != nil && p.state.Track.Duration == 0 {
 			tCopy := *p.state.Track
@@ -1389,6 +1396,7 @@ func (p *Player) Next() error {
 		}
 		p.state.Track = &tCopy
 		p.state.Loading = false
+		p.state.PlayID++
 		p.state.Playing = true
 		p.state.Position = 0
 		p.state.Error = ""

@@ -314,6 +314,32 @@ func TestSinkErrorDoesNotPersistInPlayerState(t *testing.T) {
 	}
 }
 
+func TestRepeatOneChangesPlayID(t *testing.T) {
+	track := provider.Track{ID: "1"}
+	p := &Player{sink: noopSink{}, queue: []provider.Track{track}}
+	t.Cleanup(func() { _ = p.Close() })
+	p.state = player.State{Track: &track, Playing: true, PlayID: 1, RepeatMode: player.RepeatModeOne}
+	prep := &preparedNext{track: track, streamURL: "file:///repeat.flac"}
+	p.nextPrep = prep
+	p.handleStreamStart(prep.streamURL)
+	if p.state.PlayID != 2 {
+		t.Fatal("gapless repeat kept the previous play ID")
+	}
+	if err := p.Seek(0); err != nil {
+		t.Fatal(err)
+	}
+	if p.state.PlayID != 2 {
+		t.Fatal("seek changed the play ID")
+	}
+	p.nextPrep = prep
+	if err := p.Next(); err != nil {
+		t.Fatal(err)
+	}
+	if p.state.PlayID != 3 {
+		t.Fatal("prepared repeat kept the previous play ID")
+	}
+}
+
 func TestGaplessStreamStartTransitionsToPreparedNextTrack(t *testing.T) {
 	sink := &spySink{}
 	breatheURL := "http://127.0.0.1:1234/stream/2-999/tok.aac"
