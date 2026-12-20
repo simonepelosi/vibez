@@ -1471,7 +1471,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.queueIDs = msg.IDs
 		m.queue.SetTracks(m.queueTracks)
-
 		cmds = append(cmds, m.playerCmd(func(p player.Player) error {
 			if msg.PlaylistID != "" {
 				return p.SetPlaylist(msg.PlaylistID, msg.StartIdx)
@@ -3200,7 +3199,6 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.playerState.Playing = false
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
-
 			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
 		}
 

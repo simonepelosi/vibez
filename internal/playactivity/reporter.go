@@ -441,8 +441,11 @@ var libraryID = regexp.MustCompile(`^[ailp]\.[a-zA-Z0-9]+$`)
 // personalStation matches the IDs of personal stations, such as the user's own.
 var personalStation = regexp.MustCompile(`^st\.([0-9]+)$`)
 
+// containerType tells Apple what kind of container c is. IDs vibez makes up
+// itself, such as "vibez:favorites", mean nothing to Apple, so they are
+// reported as no container at all.
 func containerType(c provider.Container) int {
-	if c.ID == "" {
+	if c.ID == "" || strings.HasPrefix(c.ID, "vibez:") {
 		return containerUnknown
 	}
 	switch c.Kind {
@@ -488,7 +491,7 @@ func buildContainerIDs(c provider.Container) map[string]any {
 	case containerRadio:
 		ids := map[string]any{"station-id": c.ID}
 		if m := personalStation.FindStringSubmatch(c.ID); m != nil {
-			if n, err := strconv.Atoi(m[1]); err == nil {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
 				ids["station-personalized-id"] = n
 			}
 		}

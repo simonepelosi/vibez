@@ -281,6 +281,7 @@ func TestContainerIsReported(t *testing.T) {
 		{"library playlist", provider.Container{Kind: "playlist", ID: "p.NpML3C53leo"}, 2, "playlist", map[string]any{"universal-library-id": "p.NpML3C53leo"}},
 		{"station", provider.Container{Kind: "station", ID: "ra.978194965"}, 1, "station", map[string]any{"station-id": "ra.978194965"}},
 		{"personal station", provider.Container{Kind: "station", ID: "st.42"}, 1, "station", map[string]any{"station-id": "st.42", "station-personalized-id": float64(42)}},
+		{"vibez favorites", provider.Container{Kind: "playlist", ID: "vibez:favorites"}, 0, "music_kit-integration", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
