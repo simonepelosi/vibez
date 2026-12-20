@@ -274,3 +274,28 @@ func TestUnavailableStopsAfterOnePass(t *testing.T) {
 		})
 	}
 }
+
+// Shuffle turned on partway through a chain of skips clears the played set,
+// so the picker must not land on a track that already failed and stop early.
+func TestUnavailableShuffleSkipsEarlierFailures(t *testing.T) {
+	for range 50 {
+		p := &Player{queue: []provider.Track{{ID: "A"}, {ID: "B"}, {ID: "C"}}, idx: 1}
+		p.state.ShuffleMode = true
+		got, ok := p.afterUnavailableLocked(map[string]bool{"A": true, "B": true})
+		if !ok || got.ID != "C" || p.idx != 2 {
+			t.Fatalf("afterUnavailableLocked = (%q, %v), idx %d; want C at 2", got.ID, ok, p.idx)
+		}
+	}
+}
+
+func TestUnavailableShuffleClearsPickWhenAllFail(t *testing.T) {
+	p := &Player{queue: []provider.Track{{ID: "A"}, {ID: "B"}}, idx: 1}
+	p.state.ShuffleMode = true
+	p.state.RepeatMode = player.RepeatModeAll
+	if got, ok := p.afterUnavailableLocked(map[string]bool{"A": true, "B": true}); ok {
+		t.Fatalf("afterUnavailableLocked picked %q from an all-failed queue", got.ID)
+	}
+	if p.shuffleNextID != "" || p.shuffleNewPass {
+		t.Fatalf("stale shuffle pick: shuffleNextID=%q shuffleNewPass=%v", p.shuffleNextID, p.shuffleNewPass)
+	}
+}

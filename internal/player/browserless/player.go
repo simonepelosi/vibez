@@ -898,19 +898,14 @@ func (p *Player) trackLoadTimeout() time.Duration {
 // playable song, but must never retry an ID that just failed in this chain.
 func (p *Player) afterUnavailableLocked(unavailable map[string]bool) (provider.Track, bool) {
 	if p.state.ShuffleMode && len(p.queue) > 1 {
-		idx, ok := p.shuffleNextLocked()
-		if ok && p.shuffleNewPass {
-			// Preserve the failures across a shuffle pass boundary.
-			p.resetShuffleLocked()
-			for id := range unavailable {
-				p.shufflePlayed[id] = true
-			}
-			idx, ok = p.shuffleNextLocked()
-		}
-		if ok && !unavailable[p.queue[idx].ID] {
+		if idx, ok := p.shuffleAvailableLocked(unavailable); ok {
 			p.idx = idx
 			return p.queue[idx], true
 		}
+		// Nothing left to play: drop the pick so a later Next does not
+		// reuse a failed track.
+		p.shuffleNextID = ""
+		p.shuffleNewPass = false
 	} else {
 		for step := 1; step < len(p.queue); step++ {
 			idx := p.idx + step
@@ -925,6 +920,40 @@ func (p *Player) afterUnavailableLocked(unavailable map[string]bool) (provider.T
 		}
 	}
 	return provider.Track{}, false
+}
+
+// shuffleAvailableLocked picks the next shuffle track that has not failed in
+// this chain of skips. The failures are marked as played before every pick,
+// because shuffle state can be cleared partway through the chain (shuffle
+// turned on, or a new repeat-all pass), and it crosses at most one pass
+// boundary, so a queue where every track fails stops. Requires p.mu held.
+func (p *Player) shuffleAvailableLocked(unavailable map[string]bool) (int, bool) {
+	newPass := false
+	for range len(p.queue) + 1 {
+		if p.shufflePlayed == nil {
+			p.shufflePlayed = make(map[string]bool)
+		}
+		for id := range unavailable {
+			p.shufflePlayed[id] = true
+		}
+		idx, ok := p.shuffleNextLocked()
+		if !ok {
+			return 0, false
+		}
+		if p.shuffleNewPass {
+			if newPass {
+				return 0, false
+			}
+			newPass = true
+			p.resetShuffleLocked()
+			continue
+		}
+		if !unavailable[p.queue[idx].ID] {
+			return idx, true
+		}
+		p.shuffleNextID = ""
+	}
+	return 0, false
 }
 
 func (p *Player) playTrack(t provider.Track) {
