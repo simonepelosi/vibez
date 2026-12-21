@@ -247,6 +247,12 @@ type playlistCreatedMsg struct {
 }
 type SessionExpiredMsg struct{}
 type SessionRestoredMsg struct{}
+
+// QueueSyncMsg replaces the TUI queue view when an external control channel
+// (such as local MCP IPC) updates the player's queue.
+type QueueSyncMsg struct {
+	Tracks []provider.Track
+}
 type lyricsResultMsg struct {
 	trackID string
 	result  *lyrics.Result
@@ -1522,6 +1528,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.vibePlanner = msg.planner
 			m.vibe.SetBackend(msg.planner.Name())
 			m.appendLog("[vibe] planner: " + msg.planner.Name())
+		}
+
+	case QueueSyncMsg:
+		tracks := append([]provider.Track(nil), msg.Tracks...)
+		ids := make([]string, len(tracks))
+		for i, t := range tracks {
+			ids[i] = views.PlaybackID(t)
+		}
+		m.queueTracks = tracks
+		m.queueIDs = ids
+		m.queue.SetTracks(m.queueTracks)
+		if len(tracks) == 0 {
+			m.queueMiniOffset = 0
 		}
 
 	case memTickMsg:

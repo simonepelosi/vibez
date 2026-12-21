@@ -16,6 +16,7 @@ import (
 	"github.com/simone-vibes/vibez/internal/lastfm"
 	demoPlayer "github.com/simone-vibes/vibez/internal/player/demo"
 	localPlayer "github.com/simone-vibes/vibez/internal/player/local"
+	"github.com/simone-vibes/vibez/internal/provider"
 	demoProvider "github.com/simone-vibes/vibez/internal/provider/demo"
 	localProvider "github.com/simone-vibes/vibez/internal/provider/local"
 	"github.com/simone-vibes/vibez/internal/tui"
@@ -57,6 +58,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&hybrid, "hybrid", false, "play matching local lossless files from music_dir in Apple Music queues")
 	rootCmd.PersistentFlags().StringVar(&musicDir, "music-dir", "", "path to your music directory (saved to config)")
 	rootCmd.PersistentFlags().BoolVar(&noDiscord, "no-discord", false, "disable Discord Rich Presence")
+	rootCmd.PersistentFlags().BoolVar(&mcpIPC, "mcp-ipc", false, "enable local authenticated control IPC for 'vibez mcp'")
 }
 
 func runTUI(_ *cobra.Command, _ []string) error {
@@ -141,8 +143,13 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		opts.Backend = "Local mode · playing from " + cfg.MusicDir
 		opts.ScanNotice = prov.ScanNotice()
 		prog := tea.NewProgram(tui.New(cfg, prov, plyr, opts))
-		stopRPC := startDiscordRPC(cfg, plyr, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
+		stopRPC := startDiscordRPC(cfg, plyr, debugLog)
 		defer stopRPC()
+		stopIPC := startControlIPC(cfg, prov, plyr, func(tracks []provider.Track) {
+			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
+		}, debugLog)
+		defer stopIPC()
 		_, err = prog.Run()
 		return err
 	}
@@ -155,6 +162,10 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		opts.IconPath = iconPath
 		opts.Backend = "Demo mode · built-in fake tracks, no credentials required"
 		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
+		stopIPC := startControlIPC(cfg, dp, p, func(tracks []provider.Track) {
+			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
+		}, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		defer stopIPC()
 		_, err = prog.Run()
 		return err
 	}
