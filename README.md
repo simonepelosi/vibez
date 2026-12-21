@@ -67,8 +67,8 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 ### 🌀 Vibe Mode (`v`), Discovery (`d`), and Radio (`R`)
 
 - **Describe music in plain English** — press `v`, type your mood or activity ("late night coding", "Sunday morning chill"), and vibez builds and plays a queue of matching tracks
-- **Local AI planners (auto) & opt-in CLI agents** — `"auto"` uses only local on-device HTTP runtimes (**◉ Ollama** on `:11434`, **◈ LM Studio** on `:1234`, or a custom `"vibe_endpoint"`) and falls back instantly to the built-in keyword mood engine (**⌕ Keyword**). Installed CLI agents (**π `omp`**, **✳ `claude`**, **✦ `gemini`**, **⎔ `codex`**, **❖ `copilot`**, **⟡ `opencode`**, **◇ `llm`**) can be opted into explicitly via `:vibe <cli> [model]` or `"vibe_backend": "<cli>"`, running in a hermetic tool-disabled sandbox
-- **Switch backends anytime** — run `:vibe` to inspect the active planner or `:vibe <auto|omp|ollama|lmstudio|llamacpp|gemini|copilot|opencode|claude|codex|llm|keyword> [model]` (e.g. `:vibe omp` or `:vibe ollama qwen2.5:7b`) to switch on the fly
+- **Local AI planners (auto) & opt-in CLI/ACP agents** — `"auto"` uses only local on-device runtimes (**◉ Ollama** on `:11434`, **◈ LM Studio** on `:1234`, a custom `"vibe_endpoint"`, or **⌘ macOS 26+ Apple FoundationModels** on Apple Silicon) and falls back instantly to the built-in keyword mood engine (**⌕ Keyword**). Installed CLI agents (**π `omp`**, **✳ `claude`**, **✦ `gemini`**, **⎔ `codex`**, **❖ `copilot`**, **⟡ `opencode`**, **◇ `llm`**) and warm idle-reaped ACP sessions (`gemini-acp`, `opencode-acp`, `codex-acp`, or `"vibe_acp": true`) can be opted into explicitly via `:vibe <backend> [model]` or `"vibe_backend"`, running in a hermetic tool-disabled sandbox
+- **Switch backends anytime** — run `:vibe` to inspect the active planner or `:vibe <auto|apple-fm|ollama|lmstudio|llamacpp|omp|gemini|gemini-acp|copilot|opencode|opencode-acp|claude|codex|codex-acp|llm|keyword> [model]` (e.g. `:vibe apple-fm`, `:vibe gemini-acp`, or `:vibe ollama qwen2.5:7b`) to switch on the fly
 - **Catalog-grounded results** — resolves `(Artist, Title)` seed tracks and search queries in parallel against your active provider (filtering out karaoke/tribute covers)
 - **Discovery Mode (`d` / `:discover <n>|auto`)** — open a 5-step similarity picker (`same artist` to `pure discovery`), dial similarity live with `+`/`-`, and auto-queue related tracks continuously or in batches
 - **Radio Mode (`R` / `ctrl+r`)** — seed an endless Apple Music station from the playing track, a queued track, or a search result
@@ -417,6 +417,7 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
   "discord_rpc": true,
   "listening_history": true,
   "vibe_backend": "auto",
+  "vibe_acp": false,
   "vibe_model": "",
   "vibe_endpoint": "",
   "vibe_timeout": "30s"
@@ -435,7 +436,8 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `discord_rpc` | Enable Discord Rich Presence (`--no-discord` overrides at runtime) | `true` |
 | `discord_client_id` | Custom Discord application ID override | `""` |
 | `listening_history` | Report plays to Apple Music (Recently Played, Replay, recommendations). Apple's own "Use Listening History" account setting still applies | `true` |
-| `vibe_backend` | Vibe planner: `"auto"`, `"ollama"`, `"lmstudio"`, `"llamacpp"`, `"openai"` (OpenAI-compat local URL), `"keyword"` | `"auto"` |
+| `vibe_backend` | Vibe planner: `"auto"`, `"apple-fm"` (macOS 26+ on-device), `"ollama"`, `"lmstudio"`, `"llamacpp"`, `"openai"`, CLI/ACP agents (`"omp"`, `"claude"`, `"gemini"`, `"gemini-acp"`, `"opencode"`, `"opencode-acp"`, `"codex"`, `"codex-acp"`, `"copilot"`, `"llm"`), `"keyword"` | `"auto"` |
+| `vibe_acp` | Keep a warm idle-reaped (5 min TTL) ACP stdio session for ACP-capable CLI backends (`gemini`, `opencode`) | `false` |
 | `vibe_model` | Optional model name override for the Vibe LLM planner | auto-detected |
 | `vibe_endpoint` | Custom URL for Ollama / LM Studio / `llama-server` / OpenAI-compatible runtime | local defaults |
 | `vibe_timeout` | Timeout for LLM Vibe planning (e.g. `"30s"`, `"1m"`) | `"30s"` |

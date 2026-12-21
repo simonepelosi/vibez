@@ -185,17 +185,17 @@ func BackendEmoji(backend string) string {
 		return "◉"
 	case "lmstudio":
 		return "◈"
-	case "apple-fm", "foundationmodels":
+	case "apple-fm", "applefm", "foundationmodels", "foundation-models":
 		return "⌘"
 	case "claude":
 		return "✳"
-	case "gemini":
+	case "gemini", "gemini-acp":
 		return "✦"
-	case "codex", "openai":
+	case "codex", "codex-acp", "openai":
 		return "⎔"
 	case "copilot":
 		return "❖"
-	case "opencode", "local":
+	case "opencode", "opencode-acp", "local":
 		return "⟡"
 	case "llm":
 		return "◇"

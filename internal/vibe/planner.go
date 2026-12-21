@@ -953,16 +953,20 @@ func (p *OpenAICompatPlanner) Plan(ctx context.Context, req PlanRequest) (*VibeP
 // Backend to "llamacpp" / "llama.cpp" / "llama-server" (which defaults to
 // 127.0.0.1:8080) or set Endpoint explicitly.
 type DetectOptions struct {
-	Backend       string // "auto" (default), "omp", "ollama", "lmstudio", "llamacpp", "claude", "gemini", "codex", "copilot", "opencode", "llm", "openai", "keyword"
+	Backend       string // "auto" (default), "apple-fm", "omp", "ollama", "lmstudio", "llamacpp", "claude", "gemini", "gemini-acp", "codex", "codex-acp", "copilot", "opencode", "opencode-acp", "llm", "openai", "keyword"
 	Model         string
 	Endpoint      string
 	AllowRemote   bool          // when false (default), only loopback runtime URLs are permitted
 	DisableCLI    bool          // when true, never auto-detect or invoke external CLI agents
+	UseACP        bool          // when true, prefer warm ACP pool for ACP-capable CLI agents (gemini, opencode)
 	PlanTimeout   time.Duration // optional per-request timeout override (defaults to DefaultPlanTimeout)
 	OllamaBaseURL string        // optional override for testing
 	LMStudioURL   string        // optional override for testing
 	LlamaCppURL   string        // optional override for testing
 	CLILookup     func(agent string) (string, error)
+	ACPLookup     func(agent string) (string, error)
+	ACPPool       *ACPPool
+	AppleFMProbe  func(ctx context.Context, allowCompile bool) (string, error)
 	Client        *http.Client
 }
 
@@ -973,9 +977,23 @@ func (opts DetectOptions) cliLookup() func(string) (string, error) {
 	return LookPathCLI
 }
 
-// DetectPlanner resolves an explicitly configured planner (local HTTP runtime
-// or opt-in CLI agent) or, in "auto" mode, probes only on-device HTTP runtimes
-// before falling back to KeywordAgent.
+func (opts DetectOptions) acpLookup() func(string) (string, error) {
+	if opts.ACPLookup != nil {
+		return opts.ACPLookup
+	}
+	return LookPathACP
+}
+
+func (opts DetectOptions) appleFMProbe() func(context.Context, bool) (string, error) {
+	if opts.AppleFMProbe != nil {
+		return opts.AppleFMProbe
+	}
+	return ProbeAppleFM
+}
+
+// DetectPlanner resolves an explicitly configured planner (on-device runtime,
+// macOS FoundationModels, or opt-in CLI/ACP agent) or, in "auto" mode, probes
+// only on-device runtimes before falling back to KeywordAgent.
 func DetectPlanner(ctx context.Context, opts DetectOptions) Planner {
 	backend := strings.ToLower(strings.TrimSpace(opts.Backend))
 	ollamaURL := opts.OllamaBaseURL
@@ -994,14 +1012,48 @@ func DetectPlanner(ctx context.Context, opts DetectOptions) Planner {
 		llamaURL = defaultLlamaCppBaseURL
 	}
 	lookup := opts.cliLookup()
+	acpLookup := opts.acpLookup()
 
-	if !opts.DisableCLI {
-		if cliAgent := NormalizeCLIAgent(backend); cliAgent != "" {
-			if bin, err := lookup(cliAgent); err == nil && bin != "" {
-				return &CLIPlanner{Agent: cliAgent, BinaryPath: bin, Model: opts.Model, Timeout: opts.PlanTimeout}
-			}
+	if NormalizeAppleFMBackend(backend) {
+		if helperPath, err := opts.appleFMProbe()(ctx, true); err == nil && helperPath != "" {
+			return &AppleFMPlanner{HelperPath: helperPath, Timeout: opts.PlanTimeout}
+		}
+		return &KeywordAgent{}
+	}
+
+	if acpAgent := NormalizeACPBackend(backend); acpAgent != "" {
+		if opts.DisableCLI {
 			return &KeywordAgent{}
 		}
+		if bin, err := acpLookup(acpAgent); err == nil && bin != "" {
+			return &ACPPlanner{
+				Agent:      acpAgent,
+				BinaryPath: bin,
+				Model:      opts.Model,
+				Timeout:    opts.PlanTimeout,
+				Pool:       opts.ACPPool,
+			}
+		}
+		return &KeywordAgent{}
+	}
+	if cliAgent := NormalizeCLIAgent(backend); cliAgent != "" {
+		if opts.DisableCLI {
+			return &KeywordAgent{}
+		}
+		if bin, err := lookup(cliAgent); err == nil && bin != "" {
+			if opts.UseACP && SupportsACP(cliAgent) {
+				return &ACPPlanner{
+					Agent:         cliAgent,
+					BinaryPath:    bin,
+					Model:         opts.Model,
+					Timeout:       opts.PlanTimeout,
+					Pool:          opts.ACPPool,
+					FallbackToCLI: true,
+				}
+			}
+			return &CLIPlanner{Agent: cliAgent, BinaryPath: bin, Model: opts.Model, Timeout: opts.PlanTimeout}
+		}
+		return &KeywordAgent{}
 	}
 
 	switch backend {
@@ -1035,20 +1087,23 @@ func DetectPlanner(ctx context.Context, opts DetectOptions) Planner {
 		}
 	}
 
-	// "auto" stays strictly on local HTTP runtimes (Ollama / LM Studio / custom
-	// VibeEndpoint) and falls back to KeywordAgent; CLI agents are explicit opt-in
-	// via Backend or `:vibe <cli>`.
+	// "auto" stays strictly on local on-device runtimes (Ollama / LM Studio /
+	// custom VibeEndpoint / macOS FoundationModels) and falls back to
+	// KeywordAgent; CLI and ACP agents are explicit opt-in via Backend or `:vibe`.
 	if m, err := probeOllamaWithPolicy(ctx, ollamaURL, opts.Model, opts.Client, opts.AllowRemote); err == nil {
 		return &OllamaPlanner{BaseURL: ollamaURL, Model: m, Timeout: opts.PlanTimeout, AllowRemote: opts.AllowRemote, Client: opts.Client}
 	}
 	if m, err := probeOpenAICompatWithPolicy(ctx, lmURL, opts.Model, opts.Client, opts.AllowRemote); err == nil {
 		return &OpenAICompatPlanner{BackendName: "lmstudio", BaseURL: lmURL, Model: m, Timeout: opts.PlanTimeout, AllowRemote: opts.AllowRemote, Client: opts.Client}
 	}
+	if helperPath, err := opts.appleFMProbe()(ctx, false); err == nil && helperPath != "" {
+		return &AppleFMPlanner{HelperPath: helperPath, Timeout: opts.PlanTimeout}
+	}
 	return &KeywordAgent{}
 }
 
-// AvailableBackends returns the list of currently reachable local HTTP runtimes
-// and installed CLI agents on the machine (always ending with "keyword").
+// AvailableBackends returns the list of currently reachable local runtimes
+// and installed CLI/ACP agents on the machine (always ending with "keyword").
 func AvailableBackends(ctx context.Context, opts DetectOptions) []string {
 	var out []string
 	if _, err := probeOllamaWithPolicy(ctx, opts.OllamaBaseURL, "", opts.Client, opts.AllowRemote); err == nil {
@@ -1057,11 +1112,21 @@ func AvailableBackends(ctx context.Context, opts DetectOptions) []string {
 	if _, err := probeOpenAICompatWithPolicy(ctx, opts.LMStudioURL, "", opts.Client, opts.AllowRemote); err == nil {
 		out = append(out, "lmstudio")
 	}
+	if helperPath, err := opts.appleFMProbe()(ctx, false); err == nil && helperPath != "" {
+		out = append(out, appleFMBackendName)
+	}
 	if !opts.DisableCLI {
 		lookup := opts.cliLookup()
 		for _, agent := range SupportedCLIAgents {
 			if bin, err := lookup(agent); err == nil && bin != "" {
 				out = append(out, agent)
+			}
+		}
+		acpLookup := opts.acpLookup()
+		for _, backend := range SupportedACPBackends {
+			agent := NormalizeACPBackend(backend)
+			if bin, err := acpLookup(agent); err == nil && bin != "" {
+				out = append(out, backend)
 			}
 		}
 	}
