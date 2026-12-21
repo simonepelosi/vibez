@@ -417,11 +417,11 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
   "hybrid_playback": false,
   "discord_rpc": true,
   "listening_history": true,
-  "mcp_ipc": false,
   "vibe_backend": "auto",
   "vibe_model": "",
   "vibe_endpoint": "",
-  "vibe_timeout": "30s"
+  "vibe_timeout": "30s",
+  "mcp_ipc": false
 }
 ```
 
@@ -437,11 +437,11 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `discord_rpc` | Enable Discord Rich Presence (`--no-discord` overrides at runtime) | `true` |
 | `discord_client_id` | Custom Discord application ID override | `""` |
 | `listening_history` | Report plays to Apple Music (Recently Played, Replay, recommendations). Apple's own "Use Listening History" account setting still applies | `true` |
-| `mcp_ipc` | Enable the opt-in local authenticated control socket/named pipe for `vibez mcp` (`--mcp-ipc` enables for the current launch only) | `false` |
 | `vibe_backend` | Vibe planner: `"auto"`, `"ollama"`, `"lmstudio"`, `"llamacpp"`, `"openai"` (OpenAI-compat local URL), `"keyword"` | `"auto"` |
 | `vibe_model` | Optional model name override for the Vibe LLM planner | auto-detected |
 | `vibe_endpoint` | Custom URL for Ollama / LM Studio / `llama-server` / OpenAI-compatible runtime | local defaults |
 | `vibe_timeout` | Timeout for LLM Vibe planning (e.g. `"30s"`, `"1m"`) | `"30s"` |
+| `mcp_ipc` | Enable the opt-in local authenticated control socket/named pipe for `vibez mcp` (`--mcp-ipc` enables for the current launch only) | `false` |
 | `auth_port` | Localhost callback port during `vibez auth login` | `7777` |
 | `storefront` | Override Apple Music storefront code (auto-detected on login) | `""` |
 | `wsl` | Audio buffer tuning hint for WSL2 environments | `false` |

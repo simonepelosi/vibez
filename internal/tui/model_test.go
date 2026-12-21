@@ -5530,25 +5530,6 @@ func TestVibeCommand_SelectsOMPAndKeywordBackends(t *testing.T) {
 	}
 }
 
-func TestQueueSyncMsg_UpdatesQueueFromExternalIPC(t *testing.T) {
-	m := newModel(nil)
-	tracks := []provider.Track{
-		{ID: "i.1", CatalogID: "1001", Title: "First", Artist: "Artist A"},
-		{ID: "1002", Title: "Second", Artist: "Artist B"},
-	}
-	_, _ = m.Update(QueueSyncMsg{Tracks: tracks})
-	if len(m.queueTracks) != 2 || len(m.queueIDs) != 2 {
-		t.Fatalf("queue after QueueSyncMsg = (%d tracks, %d ids), want (2, 2)", len(m.queueTracks), len(m.queueIDs))
-	}
-	if m.queueIDs[0] != "i.1" || m.queueIDs[1] != "1002" {
-		t.Errorf("queueIDs = %v, want [i.1 1002]", m.queueIDs)
-	}
-	_, _ = m.Update(QueueSyncMsg{})
-	if len(m.queueTracks) != 0 || m.queueMiniOffset != 0 {
-		t.Fatalf("empty QueueSyncMsg did not clear queue: len=%d offset=%d", len(m.queueTracks), m.queueMiniOffset)
-	}
-}
-
 func TestVibeCommand_RejectsInvalidModelFlags(t *testing.T) {
 	m := newModel(nil)
 	origBackend := m.cfg.VibeBackend
@@ -6193,5 +6174,24 @@ func TestLyricsResult_TransientErrorAllowsRetryOnReopen(t *testing.T) {
 	}
 	if cmd := m.activatePanel(lyricsIdx); cmd != nil {
 		t.Fatal("expected nil command when reopening lyrics after genuine ErrNotFound")
+	}
+}
+
+func TestQueueSyncMsg_UpdatesQueueFromExternalIPC(t *testing.T) {
+	m := newModel(nil)
+	tracks := []provider.Track{
+		{ID: "i.1", CatalogID: "1001", Title: "First", Artist: "Artist A"},
+		{ID: "1002", Title: "Second", Artist: "Artist B"},
+	}
+	_, _ = m.Update(QueueSyncMsg{Tracks: tracks})
+	if len(m.queueTracks) != 2 || len(m.queueIDs) != 2 {
+		t.Fatalf("queue after QueueSyncMsg = (%d tracks, %d ids), want (2, 2)", len(m.queueTracks), len(m.queueIDs))
+	}
+	if m.queueIDs[0] != "i.1" || m.queueIDs[1] != "1002" {
+		t.Errorf("queueIDs = %v, want [i.1 1002]", m.queueIDs)
+	}
+	_, _ = m.Update(QueueSyncMsg{})
+	if len(m.queueTracks) != 0 || m.queueMiniOffset != 0 {
+		t.Fatalf("empty QueueSyncMsg did not clear queue: len=%d offset=%d", len(m.queueTracks), m.queueMiniOffset)
 	}
 }
