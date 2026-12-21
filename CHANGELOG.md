@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] — 2026-12-21
+
+### Added
+- **macOS Apple FoundationModels planner & warm ACP session pool for Vibe Mode (#312, refs #215)** — adds the `apple-fm` on-device Vibe planner on macOS 26+ Apple Silicon via an embedded Swift `FoundationModels` helper compiled on demand into a private cache (strictly local, auto-detected in `"auto"` mode after local HTTP runtimes with zero-latency fallback), plus an opt-in warm idle-reaped ACP (Agent Client Protocol) JSON-RPC session pool (`"vibe_acp": true`) supporting `gemini`, `opencode`, and sandboxed `codex-acp` (with isolated `config.toml` disabling MCP/tools/web search, `session/close` cleanup, bounded worker recycling, and non-blocking pool shutdown; thanks to `@ianswope` for review).
+- **MCP server (`vibez mcp`) & opt-in local control IPC (#313, closes #215)** — adds a Model Context Protocol stdio server (`vibez mcp`) backed by an opt-in authenticated local control transport (`--mcp-ipc` or `"mcp_ipc": true`) using a `0600` Unix domain socket with `SO_PEERCRED`/`LOCAL_PEERCRED` verification (Linux/macOS) or a per-user SDDL Windows named pipe with server SID check plus a 256-bit per-session bearer token. Exposes 7 tools (`vibez_get_state`, `vibez_search`, `vibez_list_playlists`, `vibez_get_playlist_tracks`, `vibez_play_tracks`, `vibez_queue_tracks`, `vibez_control`) across Apple Music, `--local`, and `--demo` modes with live TUI queue sync and catalog `pl.*` playlist resolution (thanks to `@ianswope` for review).
+- **Standalone opt-in desktop track-change notifications (#314)** — adds `--notifications` / `"desktop_notifications": true` for debounced, sanitized OS toast notifications on track transitions, independent of MPRIS/SMTC media widgets: Linux D-Bus `org.freedesktop.Notifications` with `replaces_id` deduplication and `GetCapabilities` `body-markup` escaping, macOS native `osascript` notifications with safe argv passing, and Windows Toast notifications via the registered Windows PowerShell AUMID with XML-escaped `ToastGeneric` payloads (thanks to `@ianswope` for review).
+
 ## [2.3.10] — 2026-12-21
 
 ### Fixed
