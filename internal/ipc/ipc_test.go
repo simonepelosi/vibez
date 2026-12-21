@@ -227,3 +227,61 @@ func TestUnixEndpoint_RefusesNonSocketAndRemovesStaleSocket(t *testing.T) {
 	}
 	_ = srv.Close()
 }
+
+type catalogPlaylistStubProvider struct {
+	demoProvider.Provider
+	tracks map[string][]provider.Track
+	err    error
+}
+
+func (p catalogPlaylistStubProvider) GetCatalogPlaylistTracks(_ context.Context, playlistID string) ([]provider.Track, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.tracks[playlistID], nil
+}
+
+func TestHandler_PlayTracks_ResolvesCatalogPlaylistIDs(t *testing.T) {
+	plyr := demoPlayer.New()
+	defer func() { _ = plyr.Close() }()
+
+	prov := catalogPlaylistStubProvider{
+		tracks: map[string][]provider.Track{
+			"pl.u-catalog1": {
+				{ID: "d1", Title: "Nights", Artist: "Frank Ocean"},
+				{ID: "d4", Title: "Redbone", Artist: "Childish Gambino"},
+				{ID: "d8", Title: "Kill Bill", Artist: "SZA"},
+			},
+		},
+	}
+	h := &Handler{Player: plyr, Provider: prov}
+
+	// Start catalog playlist from index 1 -> queue should be [d4, d8], starting on d4.
+	res, err := h.PlayTracks(context.Background(), PlayTracksParams{
+		PlaylistID: "pl.u-catalog1",
+		StartIndex: 1,
+	})
+	if err != nil {
+		t.Fatalf("PlayTracks(pl.u-catalog1): %v", err)
+	}
+	if res.State == nil || res.State.Track == nil || res.State.Track.ID != "d4" || res.State.QueueLength != 2 {
+		t.Fatalf("unexpected state after catalog playlist play: %+v", res.State)
+	}
+
+	// Out-of-range start_index must return an error instead of silently succeeding.
+	if _, err := h.PlayTracks(context.Background(), PlayTracksParams{
+		PlaylistID: "pl.u-catalog1",
+		StartIndex: 10,
+	}); err == nil {
+		t.Fatal("expected error for out-of-range start_index on catalog playlist")
+	}
+
+	// Failed catalog fetch must propagate error.
+	hFail := &Handler{
+		Player:   plyr,
+		Provider: catalogPlaylistStubProvider{err: errors.New("catalog playlist not found")},
+	}
+	if _, err := hFail.PlayTracks(context.Background(), PlayTracksParams{PlaylistID: "pl.missing"}); err == nil {
+		t.Fatal("expected error when GetCatalogPlaylistTracks fails")
+	}
+}

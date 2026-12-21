@@ -546,9 +546,12 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		startLastfmScrobbler(cfg, blPlayer, debugLog)
 		stopRPC = startDiscordRPC(cfg, blPlayer, debugLog)
 		stopActivity = startPlayActivity(cfg, blPlayer, debugLog)
-		ipcCleanup := startControlIPC(cfg, prov, blPlayer, func(tracks []provider.Track) {
+		ipcCleanup, ipcLog := startControlIPC(cfg, prov, blPlayer, func(tracks []provider.Track) {
 			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
-		}, debugLog)
+		})
+		if ipcLog != "" {
+			debugLog(ipcLog)
+		}
 		stopIPCMu.Lock()
 		if ipcClosed {
 			stopIPCMu.Unlock()

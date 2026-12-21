@@ -49,33 +49,28 @@ func init() {
 }
 
 // startControlIPC starts the opt-in local control IPC server when enabled via
-// --mcp-ipc or config.json ("mcp_ipc": true). Returns a cleanup closure.
+// --mcp-ipc or config.json ("mcp_ipc": true). It returns a cleanup closure and
+// a startup status log line (never calling tea.Program.Send synchronously so
+// callers starting IPC before prog.Run() cannot deadlock).
 func startControlIPC(
 	cfg *config.Config,
 	prov provider.Provider,
 	plyr playerpkg.Player,
 	onQueueChanged func([]provider.Track),
-	debugLog func(string),
-) func() {
+) (stop func(), statusLog string) {
 	if !mcpIPC && !cfg.MCPIPCEnabled() {
-		return func() {}
+		return func() {}, ""
 	}
 	handler := &ipc.Handler{
 		Player:         plyr,
 		Provider:       prov,
 		OnQueueChanged: onQueueChanged,
 	}
-	srv, err := ipc.Start("", handler, debugLog)
+	srv, err := ipc.Start(mcpSocket, handler, nil)
 	if err != nil {
-		if debugLog != nil {
-			debugLog(fmt.Sprintf("[mcp-ipc] failed to start control server: %s", provider.Clean(err.Error())))
-		}
-		return func() {}
-	}
-	if debugLog != nil {
-		debugLog(fmt.Sprintf("[mcp-ipc] listening on %s", provider.Clean(srv.Endpoint())))
+		return func() {}, fmt.Sprintf("[mcp-ipc] failed to start control server: %s", provider.Clean(err.Error()))
 	}
 	return func() {
 		_ = srv.Close()
-	}
+	}, fmt.Sprintf("[mcp-ipc] listening on %s", provider.Clean(srv.Endpoint()))
 }

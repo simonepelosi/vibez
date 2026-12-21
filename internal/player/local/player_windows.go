@@ -455,6 +455,24 @@ func (p *Player) GetState() (*player.State, error) {
 	return &s, nil
 }
 
+// Queue returns a snapshot copy of the current local playback queue.
+func (p *Player) Queue() []provider.Track {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]provider.Track, len(p.q.entries))
+	for i, e := range p.q.entries {
+		out[i] = e.track
+	}
+	return out
+}
+
+// QueueIndex returns the index of the currently active track in Queue(), or -1 when empty.
+func (p *Player) QueueIndex() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.q.cur
+}
+
 func (p *Player) Subscribe() <-chan player.State {
 	return p.bcast.Subscribe()
 }

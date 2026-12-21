@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/simone-vibes/vibez/internal/assets"
@@ -142,14 +143,21 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		opts.InitialTracks = tracks
 		opts.Backend = "Local mode · playing from " + cfg.MusicDir
 		opts.ScanNotice = prov.ScanNotice()
+		var progRef atomic.Pointer[tea.Program]
+		stopIPC, ipcLog := startControlIPC(cfg, prov, plyr, func(tracks []provider.Track) {
+			if pr := progRef.Load(); pr != nil {
+				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+			}
+		})
+		defer stopIPC()
+		if ipcLog != "" {
+			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
+		}
 		prog := tea.NewProgram(tui.New(cfg, prov, plyr, opts))
+		progRef.Store(prog)
 		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
 		stopRPC := startDiscordRPC(cfg, plyr, debugLog)
 		defer stopRPC()
-		stopIPC := startControlIPC(cfg, prov, plyr, func(tracks []provider.Track) {
-			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
-		}, debugLog)
-		defer stopIPC()
 		_, err = prog.Run()
 		return err
 	}
@@ -161,11 +169,18 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		dp := demoProvider.Provider{}
 		opts.IconPath = iconPath
 		opts.Backend = "Demo mode · built-in fake tracks, no credentials required"
-		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
-		stopIPC := startControlIPC(cfg, dp, p, func(tracks []provider.Track) {
-			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
-		}, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		var progRef atomic.Pointer[tea.Program]
+		stopIPC, ipcLog := startControlIPC(cfg, dp, p, func(tracks []provider.Track) {
+			if pr := progRef.Load(); pr != nil {
+				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+			}
+		})
 		defer stopIPC()
+		if ipcLog != "" {
+			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
+		}
+		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
+		progRef.Store(prog)
 		_, err = prog.Run()
 		return err
 	}

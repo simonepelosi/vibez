@@ -249,7 +249,33 @@ func (h *Handler) GetPlaylistTracks(ctx context.Context, params PlaylistTracksPa
 func (h *Handler) PlayTracks(ctx context.Context, params PlayTracksParams) (*ActionResult, error) {
 	if playlistID := strings.TrimSpace(provider.Clean(params.PlaylistID)); playlistID != "" {
 		startIdx := max(0, params.StartIndex)
-		if err := h.Player.SetPlaylist(playlistID, startIdx); err != nil {
+		if strings.HasPrefix(playlistID, "pl.") {
+			if h.Provider == nil {
+				return nil, errors.New("provider is not ready")
+			}
+			tracks, err := h.Provider.GetCatalogPlaylistTracks(ctx, playlistID)
+			if err != nil {
+				return nil, err
+			}
+			if len(tracks) == 0 {
+				return nil, fmt.Errorf("catalog playlist %s has no tracks", playlistID)
+			}
+			if startIdx >= len(tracks) {
+				return nil, fmt.Errorf("start_index %d out of range for playlist with %d track(s)", startIdx, len(tracks))
+			}
+			ids := make([]string, 0, len(tracks)-startIdx)
+			for _, t := range tracks[startIdx:] {
+				if pid := trackPlaybackID(t); pid != "" {
+					ids = append(ids, pid)
+				}
+			}
+			if len(ids) == 0 {
+				return nil, fmt.Errorf("catalog playlist %s has no playable tracks", playlistID)
+			}
+			if err := h.Player.SetQueue(ids); err != nil {
+				return nil, err
+			}
+		} else if err := h.Player.SetPlaylist(playlistID, startIdx); err != nil {
 			return nil, err
 		}
 		h.notifyQueueChanged()
@@ -294,9 +320,10 @@ func (h *Handler) QueueTracks(ctx context.Context, params QueueTracksParams) (*A
 			if err := h.Player.AppendQueue(ids); err != nil {
 				return nil, err
 			}
-			if curIdx >= 0 && curIdx < beforeLen {
+			added := len(qr.Queue()) - beforeLen
+			if curIdx >= 0 && curIdx < beforeLen && added > 0 {
 				target := curIdx + 1
-				for i := range ids {
+				for i := range added {
 					_ = h.Player.MoveInQueue(beforeLen+i, target+i)
 				}
 			}
@@ -428,14 +455,20 @@ func sanitizeTrackIDs(raw []string) ([]string, error) {
 	return ids, nil
 }
 
-func toTrackInfo(t provider.Track) TrackInfo {
+func trackPlaybackID(t provider.Track) string {
 	cleanID := provider.Clean(t.ID)
 	cleanCatID := provider.Clean(t.CatalogID)
 	// Match views.PlaybackID: library tracks (i.*) use their library ID directly.
-	playID := cleanID
 	if !strings.HasPrefix(cleanID, "i.") && cleanCatID != "" {
-		playID = cleanCatID
+		return cleanCatID
 	}
+	return cleanID
+}
+
+func toTrackInfo(t provider.Track) TrackInfo {
+	cleanID := provider.Clean(t.ID)
+	cleanCatID := provider.Clean(t.CatalogID)
+	playID := trackPlaybackID(t)
 	var genres []string
 	for _, g := range t.Genres {
 		if cg := provider.Clean(g); cg != "" {

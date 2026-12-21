@@ -361,8 +361,8 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "vibez_play_tracks",
-			Description: "Replace the current vibez queue and start playing immediately, either from explicit track playback_ids or from a library playlist_id.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"track_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":200,"description":"Track playback_id values to play immediately."},"playlist_id":{"type":"string","description":"Library playlist ID to start playing instead of track_ids."},"start_index":{"type":"integer","minimum":0,"description":"Zero-based track offset when starting a playlist_id."}},"additionalProperties":false}`),
+			Description: "Replace the current vibez queue and start playing immediately, either from explicit track playback_ids or from a library (p.*) or catalog (pl.*) playlist_id.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"track_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":200,"description":"Track playback_id values to play immediately."},"playlist_id":{"type":"string","description":"Library (p.*) or catalog (pl.*) playlist ID to start playing instead of track_ids."},"start_index":{"type":"integer","minimum":0,"description":"Zero-based track offset when starting a playlist_id."}},"additionalProperties":false}`),
 			Annotations: mutating,
 		},
 		{
