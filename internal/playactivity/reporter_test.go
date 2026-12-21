@@ -295,3 +295,74 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		t.Error("a non-2xx answer should be logged")
 	}
 }
+
+func TestContainerIsReported(t *testing.T) {
+	cases := []struct {
+		name    string
+		c       provider.Container
+		typ     int
+		feature string
+		ids     map[string]any
+	}{
+		{"catalog album", provider.Container{Kind: "album", ID: "1111577933"}, 3, "album", map[string]any{"album-adam-id": "1111577933"}},
+		{"library album", provider.Container{Kind: "album", ID: "l.AbC123"}, 3, "album", map[string]any{"cloud-album-id": "l.AbC123"}},
+		{"catalog playlist", provider.Container{Kind: "playlist", ID: "pl.9311dcccb1784eb3"}, 2, "playlist", map[string]any{"global-playlist-id": "pl.9311dcccb1784eb3"}},
+		{"library playlist", provider.Container{Kind: "playlist", ID: "p.NpML3C53leo"}, 2, "playlist", map[string]any{"universal-library-id": "p.NpML3C53leo"}},
+		{"station", provider.Container{Kind: "station", ID: "ra.978194965"}, 1, "station", map[string]any{"station-id": "ra.978194965"}},
+		{"personal station", provider.Container{Kind: "station", ID: "st.42"}, 1, "station", map[string]any{"station-id": "st.42", "station-personalized-id": float64(42)}},
+		{"vibez favorites", provider.Container{Kind: "playlist", ID: "vibez:favorites"}, 0, "music_kit-integration", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newRig(t, nil)
+			song := track("1001")
+			song.Container = tc.c
+			g.r.Update(player.State{Track: song, Playing: true})
+			start := g.next()
+			g.r.Update(player.State{Track: song, Playing: false, Position: 10 * time.Second})
+			end := g.next()
+			for _, ev := range []map[string]any{start, end} {
+				if num(t, ev, "container-type") != tc.typ || ev["feature-name"] != tc.feature {
+					t.Errorf("container-type = %v, feature-name = %v", ev["container-type"], ev["feature-name"])
+				}
+				got, _ := ev["container-ids"].(map[string]any)
+				if len(got) != len(tc.ids) {
+					t.Fatalf("container-ids = %v, want %v", got, tc.ids)
+				}
+				for k, v := range tc.ids {
+					if got[k] != v {
+						t.Errorf("container-ids[%s] = %v, want %v", k, got[k], v)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTrackQueuedOnItsOwnHasNoContainer(t *testing.T) {
+	g := newRig(t, nil)
+	g.r.Update(player.State{Track: track("1001"), Playing: true})
+	start := g.next()
+	if num(t, start, "container-type") != 0 || start["feature-name"] != "music_kit-integration" {
+		t.Errorf("start = %v", start)
+	}
+	if _, ok := start["container-ids"]; ok {
+		t.Errorf("container-ids = %v, want none", start["container-ids"])
+	}
+}
+
+func TestContainerIsFixedWhenTheSongStarts(t *testing.T) {
+	g := newRig(t, nil)
+	song := track("1001")
+	song.Container = provider.Container{Kind: "album", ID: "555"}
+	g.r.Update(player.State{Track: song, Playing: true})
+	g.next()
+	// Queuing the playing song again from elsewhere must not change the
+	// container its current play is reported under.
+	song.Container = provider.Container{Kind: "playlist", ID: "pl.x"}
+	g.r.Update(player.State{Track: song, Playing: false, Position: 10 * time.Second})
+	end := g.next()
+	if num(t, end, "container-type") != 3 {
+		t.Errorf("end container-type = %v, want album (3)", end["container-type"])
+	}
+}

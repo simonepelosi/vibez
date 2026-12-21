@@ -1919,3 +1919,24 @@ func TestShuffle_RepeatAllWithOnlyDuplicateIDsKeepsPlaying(t *testing.T) {
 		p.idx = i
 	}
 }
+
+func TestDuplicateQueueEntriesKeepTheirContainers(t *testing.T) {
+	album := provider.Container{Kind: "album", ID: "100"}
+	playlist := provider.Container{Kind: "playlist", ID: "pl.test"}
+	p := &Player{sink: noopSink{}, queue: []provider.Track{{ID: "1", Container: album}, {ID: "2", Container: album}}}
+	if err := p.AppendQueueFrom([]string{"3", "2"}, playlist); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AppendQueue([]string{"2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.MoveInQueue(3, 1); err != nil {
+		t.Fatal(err)
+	}
+	q := p.Queue()
+	for i, want := range map[int]provider.Container{1: playlist, 2: album, 4: {}} {
+		if q[i].ID != "2" || q[i].Container != want {
+			t.Errorf("entry %d = %+v, want song 2 from %+v", i, q[i], want)
+		}
+	}
+}

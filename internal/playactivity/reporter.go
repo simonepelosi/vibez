@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +63,23 @@ const (
 	endDifferentItemSelected = 5
 	endNaturalEndOfTrack     = 7
 	endExitedApplication     = 17
+)
+
+// Container types, as MusicKit JS names them.
+const (
+	containerUnknown  = 0
+	containerRadio    = 1
+	containerPlaylist = 2
+	containerAlbum    = 3
+)
+
+// Feature names. MusicKit JS reports the kind of container a play started
+// from, and music_kit-integration when there is none.
+const (
+	featureMusicKit = "music_kit-integration"
+	featureAlbum    = "album"
+	featurePlaylist = "playlist"
+	featureStation  = "station"
 )
 
 // Field values, as MusicKit JS names them.
@@ -107,6 +126,7 @@ type session struct {
 	persistent string
 	repeat     int
 	shuffle    bool
+	container  provider.Container
 }
 
 type event struct {
@@ -119,6 +139,7 @@ type event struct {
 	endReason int
 	repeat    int
 	shuffle   bool
+	container provider.Container
 }
 
 // New returns a Reporter and starts its sender. Pass nil client to use a
@@ -180,6 +201,7 @@ func (r *Reporter) Update(st player.State) {
 			id:         id,
 			track:      *st.Track,
 			persistent: newPersistentID(),
+			container:  st.Track.Container,
 		}
 		r.startLocked(st)
 		return
@@ -203,13 +225,14 @@ func (r *Reporter) startLocked(st player.State) {
 	s.resumeAt = time.Now()
 	s.repeat, s.shuffle = st.RepeatMode, st.ShuffleMode
 	r.enqueue(event{
-		typ:      eventPlayStart,
-		at:       s.resumeAt,
-		track:    s.track,
-		persist:  s.persistent,
-		startPos: s.startPos,
-		repeat:   s.repeat,
-		shuffle:  s.shuffle,
+		typ:       eventPlayStart,
+		at:        s.resumeAt,
+		track:     s.track,
+		persist:   s.persistent,
+		startPos:  s.startPos,
+		repeat:    s.repeat,
+		shuffle:   s.shuffle,
+		container: s.container,
 	})
 }
 
@@ -242,6 +265,7 @@ func (r *Reporter) stopSegmentLocked(st player.State, reason int, usePosition bo
 		endReason: reason,
 		repeat:    s.repeat,
 		shuffle:   s.shuffle,
+		container: s.container,
 	})
 }
 
@@ -362,8 +386,8 @@ func buildData(e event, dev, user, storefront string, now time.Time) map[string]
 		"type":                           itemTypeITunesStoreContent,
 		"media-type":                     mediaTypeAudio,
 		"source-type":                    sourceTypeMusicKit,
-		"feature-name":                   "music_kit-integration",
-		"container-type":                 0,
+		"feature-name":                   featureName(e.container),
+		"container-type":                 containerType(e.container),
 		"ids":                            buildIDs(e.track),
 		"persistent-id":                  e.persist,
 		"media-duration-in-milliseconds": e.track.Duration.Milliseconds(),
@@ -381,6 +405,9 @@ func buildData(e event, dev, user, storefront string, now time.Time) map[string]
 			"shuffle-play-mode": shuffleMode(e.shuffle),
 			"auto-play-mode":    autoplayOff,
 		},
+	}
+	if ids := buildContainerIDs(e.container); len(ids) > 0 {
+		d["container-ids"] = ids
 	}
 	if e.typ == eventPlayStart {
 		d["event-reason-hint-type"] = 0
@@ -407,6 +434,73 @@ func buildIDs(t provider.Track) map[string]any {
 		ids["subscription-adam-id"] = t.ID
 	}
 	return ids
+}
+
+// libraryID matches IDs of items in the user's library, the way MusicKit JS
+// tells them from catalog IDs.
+var libraryID = regexp.MustCompile(`^[ailp]\.[a-zA-Z0-9]+$`)
+
+// personalStation matches the IDs of personal stations, such as the user's own.
+var personalStation = regexp.MustCompile(`^st\.([0-9]+)$`)
+
+// containerType tells Apple what kind of container c is. IDs vibez makes up
+// itself, such as "vibez:favorites", mean nothing to Apple, so they are
+// reported as no container at all.
+func containerType(c provider.Container) int {
+	if c.ID == "" || strings.HasPrefix(c.ID, "vibez:") {
+		return containerUnknown
+	}
+	switch c.Kind {
+	case "album":
+		return containerAlbum
+	case "playlist":
+		return containerPlaylist
+	case "station":
+		return containerRadio
+	default:
+		return containerUnknown
+	}
+}
+
+func featureName(c provider.Container) string {
+	switch containerType(c) {
+	case containerAlbum:
+		return featureAlbum
+	case containerPlaylist:
+		return featurePlaylist
+	case containerRadio:
+		return featureStation
+	default:
+		return featureMusicKit
+	}
+}
+
+// buildContainerIDs names the container the way MusicKit JS does: library
+// albums and playlists by their library ID, catalog ones by their catalog ID.
+func buildContainerIDs(c provider.Container) map[string]any {
+	library := libraryID.MatchString(c.ID)
+	switch containerType(c) {
+	case containerAlbum:
+		if library {
+			return map[string]any{"cloud-album-id": c.ID}
+		}
+		return map[string]any{"album-adam-id": c.ID}
+	case containerPlaylist:
+		if library {
+			return map[string]any{"universal-library-id": c.ID}
+		}
+		return map[string]any{"global-playlist-id": c.ID}
+	case containerRadio:
+		ids := map[string]any{"station-id": c.ID}
+		if m := personalStation.FindStringSubmatch(c.ID); m != nil {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				ids["station-personalized-id"] = n
+			}
+		}
+		return ids
+	default:
+		return nil
+	}
 }
 
 func repeatMode(m int) int {

@@ -27,6 +27,8 @@ type PlayTracksMsg struct {
 	// FromTop marks a whole collection started from its first track. With
 	// shuffle on, the TUI picks a random first track instead.
 	FromTop bool
+	// Container is the album or playlist the tracks came from, if known.
+	Container provider.Container
 }
 
 // QueueTracksMsg is emitted when the user appends library tracks without
@@ -36,6 +38,8 @@ type QueueTracksMsg struct {
 	Tracks   []provider.Track
 	Label    string
 	PlayNext bool
+	// Container is the album or playlist the tracks came from, if known.
+	Container provider.Container
 }
 
 // PlaybackID returns the best ID to use for MusicKit queue descriptors.

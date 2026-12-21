@@ -176,6 +176,7 @@ func backfillEquivalent(ctx context.Context, prov *apple.AppleProvider, t provid
 	if fetched, err := prov.GetCatalogTracks(ctx, []string{id}); err == nil && len(fetched) > 0 {
 		meta := fetched[0]
 		meta.ID = t.ID
+		meta.Container = t.Container
 		meta.CatalogID = id
 		return meta
 	}
@@ -810,6 +811,7 @@ func (p *Player) scheduleNextPrefetch() {
 			if fetched, err := prov.GetCatalogTracks(ctx, []string{catalogID}); err == nil && len(fetched) > 0 {
 				meta := fetched[0]
 				meta.ID = nextTrack.ID
+				meta.Container = nextTrack.Container
 				meta.CatalogID = catalogID
 				nextTrack = meta
 			}
@@ -991,6 +993,7 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 			if fetched, err := prov.GetCatalogTracks(ctx, []string{catalogID}); err == nil && len(fetched) > 0 {
 				meta := fetched[0]
 				meta.ID = t.ID
+				meta.Container = t.Container
 				meta.CatalogID = catalogID
 				t = meta
 				p.mu.Lock()
@@ -1591,6 +1594,11 @@ func (p *Player) resolveTracksForIDs(ctx context.Context, ids []string) []provid
 }
 
 func (p *Player) SetQueue(ids []string) error {
+	return p.SetQueueFrom(ids, provider.Container{})
+}
+
+// SetQueueFrom keeps the source of each queued play with its track.
+func (p *Player) SetQueueFrom(ids []string, c provider.Container) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1599,6 +1607,9 @@ func (p *Player) SetQueue(ids []string) error {
 	defer cancel()
 
 	tracks := p.resolveTracksForIDs(ctx, ids)
+	for i := range tracks {
+		tracks[i].Container = c
+	}
 
 	p.mu.Lock()
 	p.queue = tracks
@@ -1620,6 +1631,9 @@ func (p *Player) SetPlaylist(playlistID string, startIdx int) error {
 		fetched, err := p.provider.GetPlaylistTracks(ctx, playlistID)
 		if err == nil && len(fetched) > 0 {
 			tracks = fetched
+			for i := range tracks {
+				tracks[i].Container = provider.Container{Kind: "playlist", ID: playlistID}
+			}
 		}
 	}
 
@@ -1645,6 +1659,11 @@ func (p *Player) SetPlaylist(playlistID string, startIdx int) error {
 }
 
 func (p *Player) AppendQueue(ids []string) error {
+	return p.AppendQueueFrom(ids, provider.Container{})
+}
+
+// AppendQueueFrom keeps the source of each queued play with its track.
+func (p *Player) AppendQueueFrom(ids []string, c provider.Container) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1652,6 +1671,9 @@ func (p *Player) AppendQueue(ids []string) error {
 	defer cancel()
 
 	tracks := p.resolveTracksForIDs(ctx, ids)
+	for i := range tracks {
+		tracks[i].Container = c
+	}
 
 	p.mu.Lock()
 	wasEmpty := len(p.queue) == 0
