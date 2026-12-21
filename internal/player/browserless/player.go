@@ -897,15 +897,87 @@ func (p *Player) trackLoadTimeout() time.Duration {
 	return defaultLoadTimeout
 }
 
+// afterUnavailableLocked bypasses repeat-one. Repeat-all may wrap to a
+// playable song, but must never retry an ID that just failed in this chain.
+func (p *Player) afterUnavailableLocked(unavailable map[string]bool) (provider.Track, bool) {
+	if p.state.ShuffleMode && len(p.queue) > 1 {
+		if idx, ok := p.shuffleAvailableLocked(unavailable); ok {
+			p.idx = idx
+			return p.queue[idx], true
+		}
+		// Nothing left to play: drop the pick so a later Next does not
+		// reuse a failed track.
+		p.shuffleNextID = ""
+		p.shuffleNewPass = false
+	} else {
+		for step := 1; step < len(p.queue); step++ {
+			idx := p.idx + step
+			if idx >= len(p.queue) && p.state.RepeatMode != player.RepeatModeAll {
+				break
+			}
+			idx %= len(p.queue)
+			if !unavailable[p.queue[idx].ID] {
+				p.idx = idx
+				return p.queue[idx], true
+			}
+		}
+	}
+	return provider.Track{}, false
+}
+
+// shuffleAvailableLocked picks the next shuffle track that has not failed in
+// this chain of skips. The failures are marked as played before every pick,
+// because shuffle state can be cleared partway through the chain (shuffle
+// turned on, or a new repeat-all pass), and it crosses at most one pass
+// boundary, so a queue where every track fails stops. Requires p.mu held.
+func (p *Player) shuffleAvailableLocked(unavailable map[string]bool) (int, bool) {
+	newPass := false
+	for range len(p.queue) + 1 {
+		if p.shufflePlayed == nil {
+			p.shufflePlayed = make(map[string]bool)
+		}
+		for id := range unavailable {
+			p.shufflePlayed[id] = true
+		}
+		idx, ok := p.shuffleNextLocked()
+		if !ok {
+			return 0, false
+		}
+		if p.shuffleNewPass {
+			if newPass {
+				return 0, false
+			}
+			newPass = true
+			p.resetShuffleLocked()
+			continue
+		}
+		if !unavailable[p.queue[idx].ID] {
+			return idx, true
+		}
+		p.shuffleNextID = ""
+	}
+	return 0, false
+}
+
 func (p *Player) playTrack(t provider.Track) {
 	p.playTrackAt(t, 0)
 }
 
 func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
+	p.loadTrack(t, resumePos, nil, 0)
+}
+
+// loadTrack carries unavailable IDs only through one chain of automatic skips.
+// A fresh play (including a user retry) always starts with a clean slate.
+func (p *Player) loadTrack(t provider.Track, resumePos time.Duration, unavailable map[string]bool, previousGen uint64) {
 	if resumePos < 0 || (t.Duration > 0 && resumePos >= t.Duration-2*time.Second) {
 		resumePos = 0
 	}
 	p.mu.Lock()
+	if unavailable != nil && p.playGen != previousGen {
+		p.mu.Unlock()
+		return
+	}
 	if p.playCtx != nil {
 		p.playCtx()
 		p.playCtx = nil
@@ -1126,15 +1198,17 @@ func (p *Player) playTrackAt(t provider.Track, resumePos time.Duration) {
 				s := p.state
 				s.Error = "CONTENT_RESTRICTED: " + err.Error()
 				s.SkippedID = skippedID
-				hasMore := len(p.queue) > 1 && (p.idx < len(p.queue)-1 || p.state.RepeatMode == player.RepeatModeAll)
-				if p.state.ShuffleMode && len(p.queue) > 1 {
-					_, hasMore = p.shuffleNextLocked()
+				if unavailable == nil {
+					unavailable = make(map[string]bool)
 				}
+				unavailable[t.ID] = true
+				next, hasMore := p.afterUnavailableLocked(unavailable)
+				p.ended = !hasMore
 				p.mu.Unlock()
 				p.signalPoll()
 				p.bcast.SendLog(s, "[skip] "+skippedID+": "+err.Error())
 				if hasMore {
-					_ = p.Next()
+					p.loadTrack(next, 0, unavailable, gen)
 				}
 				return
 			}
