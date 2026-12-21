@@ -323,6 +323,25 @@ func (p *Player) GetState() (*player.State, error) {
 	return &st, nil
 }
 
+// Queue returns a snapshot copy of the current demo playback queue.
+func (p *Player) Queue() []provider.Track {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]provider.Track, len(p.queue))
+	copy(out, p.queue)
+	return out
+}
+
+// QueueIndex returns the index of the currently active track in Queue().
+func (p *Player) QueueIndex() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.queue) == 0 {
+		return -1
+	}
+	return p.idx
+}
+
 func (p *Player) Subscribe() <-chan player.State {
 	ch := make(chan player.State, 8)
 	p.mu.Lock()

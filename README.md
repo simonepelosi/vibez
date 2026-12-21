@@ -91,6 +91,7 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 - **Discord Rich Presence** — displays the playing track, artist, album, cover art, and timestamps (disable with `--no-discord` or `"discord_rpc": false`)
 - **Apple Music listening history** — plays are reported to Apple Music so they appear in Recently Played, Replay and your recommendations (turn off with `"listening_history": false`)
 - **Last.fm scrobbling** — connect once with `vibez auth lastfm login`
+- **MCP Server (`vibez mcp`)** — opt-in authenticated local control socket (`--mcp-ipc` / `"mcp_ipc": true`) + stdio Model Context Protocol server so external AI agents (Claude Code, Gemini CLI, Codex, OpenCode, Zed) can inspect Now Playing, search, browse playlists, queue tracks, and control playback
 - **Built-in updater** — checks GitHub Releases on startup with checksum verification and seamless restart (skip with `--no-update`)
 
 ---
@@ -420,7 +421,8 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
   "vibe_acp": false,
   "vibe_model": "",
   "vibe_endpoint": "",
-  "vibe_timeout": "30s"
+  "vibe_timeout": "30s",
+  "mcp_ipc": false
 }
 ```
 
@@ -441,12 +443,37 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `vibe_model` | Optional model name override for the Vibe LLM planner | auto-detected |
 | `vibe_endpoint` | Custom URL for Ollama / LM Studio / `llama-server` / OpenAI-compatible runtime | local defaults |
 | `vibe_timeout` | Timeout for LLM Vibe planning (e.g. `"30s"`, `"1m"`) | `"30s"` |
+| `mcp_ipc` | Enable the opt-in local authenticated control socket/named pipe for `vibez mcp` (`--mcp-ipc` enables for the current launch only) | `false` |
 | `auth_port` | Localhost callback port during `vibez auth login` | `7777` |
 | `storefront` | Override Apple Music storefront code (auto-detected on login) | `""` |
 | `wsl` | Audio buffer tuning hint for WSL2 environments | `false` |
 | `lastfm_api_key` / `_secret` / `_session_key` | Last.fm credentials (release builds embed API key/secret automatically) | `""` |
 
 **Environment variables:** set `VIBEZ_CDM_PATH` to point directly to a regular non-symlink Widevine CDM library (`libwidevinecdm.so`, `libwidevinecdm.dylib`, or `widevinecdm.dll`) in a non-world-writable directory instead of auto-discovering or downloading; symlinks (such as Nix profile links) and unsafe permissions are skipped with a startup notice, so pass the resolved file path (for example under `/nix/store`).
+
+### Controlling vibez from external AI agents (`vibez mcp`)
+
+`vibez` includes an opt-in local control IPC endpoint and a stdio Model Context Protocol (`vibez mcp`) server:
+
+1. Start vibez with local control IPC enabled (or set `"mcp_ipc": true` in `config.json`):
+   ```sh
+   vibez --mcp-ipc
+   # Also works in --local or --demo mode:
+   vibez --demo --mcp-ipc
+   ```
+   The IPC listener is strictly user-private (owner-only Unix domain socket with `SO_PEERCRED`/`LOCAL_PEERCRED` verification on Linux/macOS, per-user DACL named pipe on Windows) and requires a per-session random 256-bit bearer token stored in a `0600` file.
+2. Register `vibez mcp` in your MCP client (Claude Code, Gemini CLI, Codex, OpenCode, Zed, etc.):
+   ```json
+   {
+     "mcpServers": {
+       "vibez": {
+         "command": "vibez",
+         "args": ["mcp"]
+       }
+     }
+   }
+   ```
+   Exposed tools: `vibez_get_state`, `vibez_search`, `vibez_list_playlists`, `vibez_get_playlist_tracks`, `vibez_play_tracks`, `vibez_queue_tracks`, and `vibez_control` (`play`, `pause`, `stop`, `next`, `previous`, `seek`, `volume`, `repeat`, `shuffle`, `clear_queue`).
 
 ---
 

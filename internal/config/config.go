@@ -77,6 +77,9 @@ type Config struct {
 	// ListeningHistory reports plays to Apple Music so they appear in Recently
 	// Played and shape recommendations (defaults to true; #298).
 	ListeningHistory *bool `json:"listening_history,omitempty"`
+	// MCPIPC enables the opt-in local authenticated control socket/named pipe
+	// used by `vibez mcp` so external AI agents can control a running instance.
+	MCPIPC bool `json:"mcp_ipc,omitempty"`
 	// VibeBackend selects the Vibe Mode planner backend ("auto", "ollama",
 	// "lmstudio", "llamacpp", "apple-fm", "openai", CLI/ACP agents, or "keyword").
 	// Defaults to "auto" (prefers local on-device runtimes and falls back to KeywordAgent).
@@ -297,6 +300,16 @@ func (c *Config) ListeningHistoryEnabled() bool {
 	return true
 }
 
+// MCPIPCEnabled reports whether the opt-in local MCP control IPC server is enabled.
+func (c *Config) MCPIPCEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.MCPIPC
+}
+
 // SetVolume updates the in-memory volume field. Call Save to persist it.
 func (c *Config) SetVolume(v float64) {
 	if c == nil {
@@ -447,6 +460,7 @@ func (c *Config) forPersistence() *Config {
 		DiscordRPC:          discordCopy,
 		DiscordClientID:     c.DiscordClientID,
 		ListeningHistory:    historyCopy,
+		MCPIPC:              c.MCPIPC,
 		VibeBackend:         c.VibeBackend,
 		VibeACP:             c.VibeACP,
 		VibePrivacy:         c.VibePrivacy,

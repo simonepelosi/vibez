@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/simone-vibes/vibez/internal/assets"
@@ -16,6 +17,7 @@ import (
 	"github.com/simone-vibes/vibez/internal/lastfm"
 	demoPlayer "github.com/simone-vibes/vibez/internal/player/demo"
 	localPlayer "github.com/simone-vibes/vibez/internal/player/local"
+	"github.com/simone-vibes/vibez/internal/provider"
 	demoProvider "github.com/simone-vibes/vibez/internal/provider/demo"
 	localProvider "github.com/simone-vibes/vibez/internal/provider/local"
 	"github.com/simone-vibes/vibez/internal/tui"
@@ -58,6 +60,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&hybrid, "hybrid", false, "play matching local lossless files from music_dir in Apple Music queues")
 	rootCmd.PersistentFlags().StringVar(&musicDir, "music-dir", "", "path to your music directory (saved to config)")
 	rootCmd.PersistentFlags().BoolVar(&noDiscord, "no-discord", false, "disable Discord Rich Presence")
+	rootCmd.PersistentFlags().BoolVar(&mcpIPC, "mcp-ipc", false, "enable local authenticated control IPC for 'vibez mcp'")
 }
 
 func runTUI(_ *cobra.Command, _ []string) error {
@@ -143,8 +146,20 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		opts.InitialTracks = tracks
 		opts.Backend = "Local mode · playing from " + cfg.MusicDir
 		opts.ScanNotice = prov.ScanNotice()
+		var progRef atomic.Pointer[tea.Program]
+		stopIPC, ipcLog := startControlIPC(cfg, prov, plyr, func(tracks []provider.Track) {
+			if pr := progRef.Load(); pr != nil {
+				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+			}
+		})
+		defer stopIPC()
+		if ipcLog != "" {
+			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
+		}
 		prog := tea.NewProgram(tui.New(cfg, prov, plyr, opts))
-		stopRPC := startDiscordRPC(cfg, plyr, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		progRef.Store(prog)
+		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
+		stopRPC := startDiscordRPC(cfg, plyr, debugLog)
 		defer stopRPC()
 		_, err = prog.Run()
 		return err
@@ -157,7 +172,18 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		dp := demoProvider.Provider{}
 		opts.IconPath = iconPath
 		opts.Backend = "Demo mode · built-in fake tracks, no credentials required"
+		var progRef atomic.Pointer[tea.Program]
+		stopIPC, ipcLog := startControlIPC(cfg, dp, p, func(tracks []provider.Track) {
+			if pr := progRef.Load(); pr != nil {
+				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+			}
+		})
+		defer stopIPC()
+		if ipcLog != "" {
+			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
+		}
 		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
+		progRef.Store(prog)
 		_, err = prog.Run()
 		return err
 	}

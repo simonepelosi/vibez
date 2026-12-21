@@ -35,6 +35,8 @@ func (p *Player) SetEqualizer(_ []player.EQBand) error { return nil }
 func (p *Player) RemoveFromQueue(_ int) error          { return nil }
 func (p *Player) MoveInQueue(_, _ int) error           { return nil }
 func (p *Player) ClearQueue() error                    { return nil }
+func (p *Player) Queue() []provider.Track              { return nil }
+func (p *Player) QueueIndex() int                      { return -1 }
 func (p *Player) GetState() (*player.State, error)     { return &player.State{}, nil }
 func (p *Player) Subscribe() <-chan player.State       { return nil }
 func (p *Player) Close() error                         { return nil }

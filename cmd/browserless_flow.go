@@ -405,6 +405,9 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	var (
 		stopRPC      func()
 		stopActivity func()
+		stopIPCMu    sync.Mutex
+		stopIPC      func()
+		ipcClosed    bool
 	)
 
 	go func() {
@@ -539,10 +542,24 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
 		setupBrowserlessPlatform(blPlayer, debugLog)
 
-		// Last.fm scrobbler & Discord RPC integration
+		// Last.fm scrobbler, Discord RPC, play activity, & opt-in MCP IPC
 		startLastfmScrobbler(cfg, blPlayer, debugLog)
 		stopRPC = startDiscordRPC(cfg, blPlayer, debugLog)
 		stopActivity = startPlayActivity(cfg, blPlayer, debugLog)
+		ipcCleanup, ipcLog := startControlIPC(cfg, prov, blPlayer, func(tracks []provider.Track) {
+			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
+		})
+		if ipcLog != "" {
+			debugLog(ipcLog)
+		}
+		stopIPCMu.Lock()
+		if ipcClosed {
+			stopIPCMu.Unlock()
+			ipcCleanup()
+		} else {
+			stopIPC = ipcCleanup
+			stopIPCMu.Unlock()
+		}
 
 		backendLabel := browserlessBackendLabel(audioBitrateKbps)
 		prog.Send(tui.EngineReadyMsg{
@@ -560,6 +577,14 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	}
 	if stopActivity != nil {
 		stopActivity()
+	}
+	stopIPCMu.Lock()
+	ipcClosed = true
+	ipcCleanup := stopIPC
+	stopIPC = nil
+	stopIPCMu.Unlock()
+	if ipcCleanup != nil {
+		ipcCleanup()
 	}
 
 	select {
