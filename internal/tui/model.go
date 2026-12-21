@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"maps"
+	"math"
 	"math/rand"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -19,6 +20,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/simone-vibes/vibez/internal/audioquality"
 	"github.com/simone-vibes/vibez/internal/config"
+	"github.com/simone-vibes/vibez/internal/discovery"
+	"github.com/simone-vibes/vibez/internal/lastfm"
 	"github.com/simone-vibes/vibez/internal/lyrics"
 	"github.com/simone-vibes/vibez/internal/openurl"
 	"github.com/simone-vibes/vibez/internal/player"
@@ -163,19 +166,21 @@ type searchDebounceMsg struct {
 	gen   int
 }
 type vibeResultMsg struct {
-	query          string
-	tracks         []provider.Track
-	action         string // vibe.ActionPlayNow, ActionQueueAppend, ActionPlayNext, ActionStartRadio
-	explanation    string // curator explanation from VibePlan
-	backend        string // planner backend that produced the plan
-	fallbackReason string // non-empty when primary planner fell back to keyword
-	usage          vibe.TokenUsage
-	err            error
-	warnings       []string // non-fatal provider failures behind an incomplete result
-	discovery      bool     // true when result is from a discovery auto-refill
-	radio          bool     // true when result is from a radio auto-refill
-	radioGen       int      // radio generation that produced this result
-	authGen        uint64
+	query           string
+	tracks          []provider.Track
+	action          string // vibe.ActionPlayNow, ActionQueueAppend, ActionPlayNext, ActionStartRadio
+	explanation     string // curator explanation from VibePlan
+	backend         string // planner backend that produced the plan
+	fallbackReason  string // non-empty when primary planner fell back to keyword
+	usage           vibe.TokenUsage
+	err             error
+	warnings        []string // non-fatal provider failures behind an incomplete result
+	discovery       bool     // true when result is from a discovery auto-refill
+	discoveryGen    int      // discovery generation that produced this result
+	discoverySource string   // human-readable provenance of discovery refill
+	radio           bool     // true when result is from a radio auto-refill
+	radioGen        int      // radio generation that produced this result
+	authGen         uint64
 }
 type vibePlannerDetectedMsg struct {
 	planner vibe.Planner
@@ -184,6 +189,7 @@ type rateSongMsg struct {
 	trackID   string
 	catalogID string
 	title     string
+	track     provider.Track
 	rating    provider.Rating // rating that was requested
 	prev      provider.Rating // rating before the optimistic update, restored on error
 	err       error
@@ -314,15 +320,24 @@ const introDone = -1
 // The similarity value (0=very different, 1=very similar) controls how
 // adventurous the search is and is set via the metric picker (d key).
 type discoveryMode struct {
-	enabled        bool
-	autoMode       bool // true = auto-refill on last song; false = one-shot
-	refillCap      int  // songs to add per cycle
-	seed           *provider.Track
-	similarity     float64         // 0.0–1.0; persists across stop/start
-	refilling      bool            // background search in progress
-	triggeredForID string          // ID of track for which we already fired a search
-	skipped        map[string]bool // IDs/keys of tracks skipped due to unavailability
-	retries        int             // consecutive failed refill attempts (circuit breaker)
+	enabled         bool
+	autoMode        bool // true = auto-refill ahead of queue end; false = one-shot
+	refillCap       int  // songs to add per cycle
+	seed            *provider.Track
+	drift           bool            // adaptive drift: follow played/loved tracks
+	similarity      float64         // 0.0–1.0; persists across stop/start
+	refilling       bool            // background search in progress
+	triggeredForID  string          // ID of track for which we already fired a search
+	skipped         map[string]bool // IDs/keys of tracks skipped/unavailable/disliked
+	played          map[string]bool // session history of played track IDs/keys
+	dislikedArtists map[string]bool // normalized artist names marked Suggest Less in this session
+	lovedSeeds      []provider.Track
+	recentArtists   map[string]int // normalized artist -> times queued in this session
+	discoveredCount int
+	lastSource      string
+	retries         int // consecutive failed refill attempts (circuit breaker)
+	generation      int // increments on start/stop/similarity-change to ignore stale results
+	cache           *discovery.SessionCache
 }
 
 const discoveryMaxRetries = 5 // give up re-arming after this many consecutive failures
@@ -331,7 +346,7 @@ const (
 	discoverySimilarityStep = 0.1
 	// discoverySameArtist is where discovery stops exploring and only queues
 	// the seed artist. The picker's "same artist" option (0.95) is above it.
-	discoverySameArtist = 0.85
+	discoverySameArtist = discovery.SameArtistThreshold
 )
 
 // ── Radio mode ──────────────────────────────────────────────────────────────
@@ -476,6 +491,9 @@ type Model struct {
 
 	// Vibe planner (auto-detected on-device runtime or KeywordAgent fallback).
 	vibePlanner vibe.Planner
+
+	// Optional public Last.fm similarity client for Discovery v2 (read-only api_key).
+	lastfmClient discovery.LastfmClient
 
 	// Optional callbacks to trigger or tear down Apple Music login/re-auth.
 	onReauth func() tea.Cmd
@@ -951,6 +969,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.lastLyricsTrackID = "" // stale; will fetch on panel open
 				}
 			}
+			// Record played tracks in Discovery session history and optionally
+			// drift the active seed as new discovered tracks start playing.
+			if m.discovery.enabled {
+				m.recordDiscoveryPlayed(*s.Track)
+			}
+			if m.discovery.enabled && m.discovery.autoMode && m.discovery.drift &&
+				m.discovery.seed != nil &&
+				views.PlaybackID(*s.Track) != views.PlaybackID(*m.discovery.seed) {
+				seedSnap := *s.Track
+				m.discovery.seed = &seedSnap
+				m.syncDiscoveryView()
+				m.appendLog(fmt.Sprintf("[discovery] seed drifted → %s — %s", s.Track.Artist, s.Track.Title))
+			}
 			// Auto-scroll mini-queue to keep the current track visible.
 			for i, t := range m.queueTracks {
 				if t.Title == s.Track.Title {
@@ -966,22 +997,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if s.Track != nil {
 			m.lyricsP.m.SetPosition(s.Position)
 		}
-		// Discovery: in auto mode, fire as soon as the last track in the queue
-		// starts playing. Triggering at the start of the last track gives the
-		// search the maximum possible time to complete before the queue runs dry.
-		// triggeredForID ensures we fire exactly once per track.
-		isLastQueued := len(m.queueTracks) > 0 && s.Track != nil &&
-			views.PlaybackID(*s.Track) == views.PlaybackID(m.queueTracks[len(m.queueTracks)-1])
+		// Compute how many queued tracks remain after the currently playing song.
+		remainingAhead := -1
+		if s.Track != nil && len(m.queueTracks) > 0 {
+			curID := views.PlaybackID(*s.Track)
+			for i := len(m.queueTracks) - 1; i >= 0; i-- {
+				if views.PlaybackID(m.queueTracks[i]) == curID {
+					remainingAhead = len(m.queueTracks) - 1 - i
+					break
+				}
+			}
+		}
+		// Discovery: in auto mode, fire once <= AutoRefillThreshold tracks remain
+		// ahead so the queue keeps a smooth lookahead buffer even across skips.
+		// triggeredForID ensures we fire at most once per playing track.
 		if m.discovery.enabled && m.discovery.autoMode && !m.discovery.refilling &&
-			isLastQueued &&
-			m.discovery.triggeredForID != s.Track.ID {
-			m.discovery.triggeredForID = s.Track.ID
+			remainingAhead >= 0 && remainingAhead <= discovery.AutoRefillThreshold &&
+			m.discovery.triggeredForID != views.PlaybackID(*s.Track) {
+			m.discovery.triggeredForID = views.PlaybackID(*s.Track)
 			m.discovery.refilling = true
 			m.syncDiscoveryView()
 			cmds = append(cmds, m.runDiscoverySearch())
 		}
-		// Radio: same last-track refill trigger as discovery, but always
-		// continuous (no one-shot mode).
+		// Radio: keep the last-track refill trigger (always continuous).
+		isLastQueued := remainingAhead == 0
 		if m.radio.enabled && !m.radio.refilling &&
 			isLastQueued &&
 			m.radio.triggeredForID != s.Track.ID {
@@ -1157,15 +1196,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case views.DiscoveryMetricSelectedMsg:
 		// User confirmed a metric in the picker — store it and immediately start
-		// discovery in continuous auto mode (mirrors the old single-key behaviour).
+		// discovery in continuous auto mode with lookahead buffering.
 		m.discovery.similarity = msg.Similarity
 		m.appendLog(fmt.Sprintf("[discovery] metric set: %.0f%% similarity", msg.Similarity*100))
 		if m.playerState.Track != nil {
-			cmds = append(cmds, m.startDiscovery(true, 1))
+			cmds = append(cmds, m.startDiscovery(true, discovery.DefaultAutoRefillCap))
 		}
 
 	case vibeResultMsg:
 		if m.loggedOut || msg.authGen != m.authGen {
+			break
+		}
+		if msg.discovery && msg.discoveryGen != m.discovery.generation {
 			break
 		}
 		if msg.radio && (!m.radio.enabled || msg.radioGen != m.radio.generation) {
@@ -1212,13 +1254,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, t := range tracks {
 				id := views.PlaybackID(t)
 				key := strings.ToLower(t.Artist + "||" + t.Title)
-				if skipped[id] {
+				normKey := discovery.TrackKey(t.Artist, t.Title)
+				if skipped[id] || skipped[key] || skipped[normKey] {
+					continue
+				}
+				if msg.discovery && m.discovery.similarity < discoverySameArtist &&
+					m.discovery.dislikedArtists[discovery.NormalizeArtist(t.Artist)] {
 					continue
 				}
 				dup := slices.Contains(m.queueIDs, id)
 				if !dup {
 					for _, qt := range m.queueTracks {
-						if strings.ToLower(qt.Artist+"||"+qt.Title) == key {
+						if strings.ToLower(qt.Artist+"||"+qt.Title) == key ||
+							discovery.TrackKey(qt.Artist, qt.Title) == normKey {
 							dup = true
 							break
 						}
@@ -1315,13 +1363,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.discovery:
 			m.discovery.refilling = false
 			m.discovery.retries = 0 // successful refill — reset circuit breaker
+			m.discovery.discoveredCount += len(tracks)
+			if msg.discoverySource != "" {
+				m.discovery.lastSource = msg.discoverySource
+			}
+			if m.discovery.recentArtists == nil {
+				m.discovery.recentArtists = make(map[string]int)
+			}
+			for _, t := range tracks {
+				if na := discovery.NormalizeArtist(t.Artist); na != "" {
+					m.discovery.recentArtists[na]++
+				}
+			}
 			if !m.discovery.autoMode {
 				// One-shot: disable discovery after this successful refill.
 				m.discovery.enabled = false
 				m.discovery.seed = nil
 			}
 			m.syncDiscoveryView()
-			m.appendLog(fmt.Sprintf("[discovery] refilled %d tracks", len(tracks)))
+			if msg.discoverySource != "" {
+				m.appendLog(fmt.Sprintf("[discovery] refilled %d tracks (%s)", len(tracks), msg.discoverySource))
+			} else {
+				m.appendLog(fmt.Sprintf("[discovery] refilled %d tracks", len(tracks)))
+			}
 		case msg.radio:
 			m.radio.refilling = false
 			m.radio.retries = 0 // successful refill — reset circuit breaker
@@ -1352,8 +1416,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLog(fmt.Sprintf("[rating] %s %s synced to Apple Music", ratingIcon(msg.rating), msg.title))
 			m.errMsg = ratingStatusMessage(msg.rating, msg.prev, msg.title)
 			m.errExpiry = time.Now().Add(3 * time.Second)
+			var nextCmd tea.Cmd
 			if msg.rating == provider.RatingDisliked && m.player != nil && m.isPlayingRatedTrack(msg.trackID, msg.catalogID) {
-				cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
+				nextCmd = m.playerCmd(func(p player.Player) error { return p.Next() })
+			}
+			feedbackRemoveCmd, feedbackRefillCmd := m.applyDiscoveryRatingFeedback(msg.track, msg.rating)
+			// Order strictly: purge upcoming tracks by the disliked artist first,
+			// then advance playback (so Next skips over them), and run any refill
+			// after removals complete so RemoveFromQueue cannot race AppendQueue.
+			if feedbackRemoveCmd != nil || nextCmd != nil || feedbackRefillCmd != nil {
+				var seq []tea.Cmd
+				if feedbackRemoveCmd != nil {
+					seq = append(seq, feedbackRemoveCmd)
+				}
+				if nextCmd != nil {
+					seq = append(seq, nextCmd)
+				}
+				if feedbackRefillCmd != nil {
+					seq = append(seq, feedbackRefillCmd)
+				}
+				if len(seq) == 1 {
+					cmds = append(cmds, seq[0])
+				} else {
+					cmds = append(cmds, tea.Sequence(seq...))
+				}
 			}
 		}
 	case searchDebounceMsg:
@@ -1963,7 +2049,7 @@ type cmdEntry struct {
 var allCommands = []cmdEntry{
 	{"save", "save <name>", "Save queue as a playlist in Apple Music"},
 	{"seek", "seek <seconds>", "Jump to a position in the current song"},
-	{"discover", "discover <n>|auto", "Queue n discovered songs now, or auto-discover indefinitely"},
+	{"discover", "discover <n>|auto|drift|refresh", "Queue n songs, auto-discover, toggle adaptive drift, or refresh upcoming"},
 	{"vibe", "vibe [backend] [model]", "Select or inspect the Vibe AI backend (auto, apple-fm, ollama, lmstudio, llamacpp, omp, claude, gemini, gemini-acp, codex, codex-acp, copilot, opencode, opencode-acp, llm, keyword)"},
 	{"vol", "vol <0-100|+n|-n>", "Set, raise, or lower volume (e.g. vol 80, vol +10, vol -5)"},
 	{"quality", "quality <high|standard|256|64>", "Set Apple Music AAC bitrate"},
@@ -2091,12 +2177,29 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 		return nil
 	case strings.HasPrefix(cmd, "discover"):
 		arg := strings.TrimSpace(strings.TrimPrefix(cmd, "discover"))
-		if arg == "" || arg == "auto" {
-			return m.startDiscovery(true, 1)
+		switch arg {
+		case "", "auto":
+			return m.startDiscovery(true, discovery.DefaultAutoRefillCap)
+		case "drift":
+			m.discovery.drift = !m.discovery.drift
+			m.syncDiscoveryView()
+			state := "off"
+			if m.discovery.drift {
+				state = "on"
+			}
+			m.appendLog("[discovery] adaptive drift " + state)
+			return nil
+		case "refresh":
+			if !m.discovery.enabled {
+				m.errMsg = "discovery mode is not active"
+				m.errExpiry = time.Now().Add(3 * time.Second)
+				return nil
+			}
+			return m.refreshDiscoveryQueue()
 		}
 		n, err := strconv.Atoi(arg)
 		if err != nil || n <= 0 {
-			m.errMsg = ":discover requires a positive number or 'auto'"
+			m.errMsg = ":discover requires a positive number, 'auto', 'drift', or 'refresh'"
 			m.errExpiry = time.Now().Add(3 * time.Second)
 			return nil
 		}
@@ -2676,8 +2779,7 @@ func (m *Model) fetchFeedItemTracksCmd(item *provider.RecommendationItem, play b
 // enableRadio resets radio session state around seed while disabling mutually
 // exclusive discovery mode.
 func (m *Model) enableRadio(seed provider.Track, refilling bool, logMsg string) {
-	m.discovery.enabled = false
-	m.syncDiscoveryView()
+	m.stopDiscovery(false)
 	m.radio.generation++
 	m.radio.enabled = true
 	m.radio.seed = &seed
@@ -2731,6 +2833,21 @@ func (m *Model) startStationRadio(stationID, title string) {
 	}, false, fmt.Sprintf("[radio] started station %q", title))
 }
 
+// stopDiscovery disables discovery mode and bumps generation so any in-flight
+// refill results are discarded cleanly.
+func (m *Model) stopDiscovery(logStop bool) {
+	wasEnabled := m.discovery.enabled
+	m.discovery.enabled = false
+	m.discovery.seed = nil
+	m.discovery.refilling = false
+	m.discovery.triggeredForID = ""
+	m.discovery.generation++
+	m.syncDiscoveryView()
+	if logStop && wasEnabled {
+		m.appendLog("[discovery] stopped")
+	}
+}
+
 // startDiscovery activates discovery mode with the configured similarity metric.
 // autoMode=false is a one-shot: n songs are queued immediately, then discovery stops.
 func (m *Model) startDiscovery(autoMode bool, n int) tea.Cmd {
@@ -2743,23 +2860,224 @@ func (m *Model) startDiscovery(autoMode bool, n int) tea.Cmd {
 	if sim == 0 {
 		sim = 0.7 // default if no metric was selected yet
 	}
-	m.stopRadio() // discovery and radio both refill on the last-track trigger — mutually exclusive
+	m.stopRadio() // discovery and radio both refill on queue tail — mutually exclusive
 	seedSnap := *m.playerState.Track
+	m.discovery.generation++
 	m.discovery.enabled = true
 	m.discovery.autoMode = autoMode
 	m.discovery.refillCap = n
 	m.discovery.seed = &seedSnap
 	m.discovery.similarity = sim
 	m.discovery.refilling = true // guard against double-trigger while search is in flight
-	m.discovery.triggeredForID = ""
+	m.discovery.triggeredForID = views.PlaybackID(seedSnap)
+	m.discovery.retries = 0
+	m.discovery.discoveredCount = 0
+	m.discovery.lastSource = ""
+	m.discovery.lovedSeeds = nil
+	m.discovery.dislikedArtists = make(map[string]bool)
+	m.discovery.recentArtists = make(map[string]int)
+	m.discovery.played = make(map[string]bool)
+	m.discovery.cache = discovery.NewSessionCache()
+	m.recordDiscoveryPlayed(seedSnap)
 	m.syncDiscoveryView()
-	mode := "auto"
+
+	mode := fmt.Sprintf("auto (%d ahead)", n)
 	if !autoMode {
 		mode = fmt.Sprintf("%d songs", n)
 	}
 	m.appendLog(fmt.Sprintf("[discovery] started from %q (similarity %.0f%%, mode=%s)",
 		m.playerState.Track.Title, sim*100, mode))
+
+	var dropCmd tea.Cmd
+	if autoMode {
+		dropCmd = m.dropQueueAfterDiscovery(&seedSnap)
+	}
+	if dropCmd != nil {
+		return tea.Sequence(dropCmd, m.runDiscoverySearch())
+	}
 	return m.runDiscoverySearch()
+}
+
+// dropQueueAfterDiscovery removes tracks queued after seed so auto-mode
+// discovery plays immediately next (mirroring startRadioFrom) without
+// blacklisting the removed tracks (so same-artist or future discovery can
+// still pick them).
+func (m *Model) dropQueueAfterDiscovery(seed *provider.Track) tea.Cmd {
+	if seed == nil || len(m.queueTracks) == 0 {
+		return nil
+	}
+	seedID := views.PlaybackID(*seed)
+	seedIdx := -1
+	for i, t := range m.queueTracks {
+		if views.PlaybackID(t) == seedID {
+			seedIdx = i
+			break
+		}
+	}
+	if seedIdx < 0 || seedIdx == len(m.queueTracks)-1 {
+		return nil
+	}
+	origLen := len(m.queueTracks)
+	m.queueTracks = m.queueTracks[:seedIdx+1]
+	m.queueIDs = m.queueIDs[:seedIdx+1]
+	m.queue.SetTracks(m.queueTracks)
+	m.appendLog(fmt.Sprintf("[discovery] cleared %d queued track(s) ahead of the seed", origLen-seedIdx-1))
+	return m.playerCmd(func(p player.Player) error {
+		for i := origLen - 1; i > seedIdx; i-- {
+			if err := p.RemoveFromQueue(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// refreshDiscoveryQueue drops upcoming queued tracks after the currently
+// playing track and triggers a fresh refill at the current similarity/seed.
+func (m *Model) refreshDiscoveryQueue() tea.Cmd {
+	if !m.discovery.enabled {
+		return nil
+	}
+	m.discovery.generation++
+	m.discovery.refilling = true
+	m.discovery.retries = 0
+	var dropCmd tea.Cmd
+	if m.playerState.Track != nil {
+		cur := *m.playerState.Track
+		m.discovery.triggeredForID = views.PlaybackID(cur)
+		dropCmd = m.dropQueueAfterDiscovery(&cur)
+	}
+	m.syncDiscoveryView()
+	m.appendLog(fmt.Sprintf("[discovery] refreshing queue (similarity %.0f%%)", m.discovery.similarity*100))
+	if dropCmd != nil {
+		return tea.Sequence(dropCmd, m.runDiscoverySearch())
+	}
+	return m.runDiscoverySearch()
+}
+
+const maxDiscoveryPlayedKeys = 2000
+
+// recordDiscoveryPlayed adds track identifiers to the session history so
+// discovery never re-queues songs already played during the session.
+func (m *Model) recordDiscoveryPlayed(t provider.Track) {
+	if m.discovery.played == nil || len(m.discovery.played) >= maxDiscoveryPlayedKeys {
+		m.discovery.played = make(map[string]bool)
+	}
+	if id := views.PlaybackID(t); id != "" {
+		m.discovery.played[id] = true
+	}
+	if t.ID != "" {
+		m.discovery.played[t.ID] = true
+	}
+	if t.CatalogID != "" {
+		m.discovery.played[t.CatalogID] = true
+	}
+	if k := discovery.RawTrackKey(t.Artist, t.Title); k != "||" {
+		m.discovery.played[k] = true
+	}
+	if nk := discovery.TrackKey(t.Artist, t.Title); nk != "||" {
+		m.discovery.played[nk] = true
+	}
+}
+
+// applyDiscoveryRatingFeedback updates active discovery session signals when
+// the user marks a track as Loved (f) or Suggest Less (x). It returns an
+// optional queue-removal command and an optional refill command separately so
+// callers can sequence removals before player.Next() and refill.
+func (m *Model) applyDiscoveryRatingFeedback(t provider.Track, rating provider.Rating) (removeCmd, refillCmd tea.Cmd) {
+	if !m.discovery.enabled || (t.Title == "" && t.Artist == "") {
+		return nil, nil
+	}
+	switch rating {
+	case provider.RatingLoved:
+		id := views.PlaybackID(t)
+		exists := false
+		for _, prev := range m.discovery.lovedSeeds {
+			if views.PlaybackID(prev) == id {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			m.discovery.lovedSeeds = append(m.discovery.lovedSeeds, t)
+			if len(m.discovery.lovedSeeds) > 5 {
+				m.discovery.lovedSeeds = m.discovery.lovedSeeds[len(m.discovery.lovedSeeds)-5:]
+			}
+		}
+		if m.discovery.drift {
+			seedSnap := t
+			m.discovery.seed = &seedSnap
+			m.syncDiscoveryView()
+			m.appendLog(fmt.Sprintf("[discovery] loved track shifted seed → %s — %s", t.Artist, t.Title))
+		}
+		return nil, nil
+
+	case provider.RatingDisliked:
+		if m.discovery.skipped == nil {
+			m.discovery.skipped = make(map[string]bool)
+		}
+		if id := views.PlaybackID(t); id != "" {
+			m.discovery.skipped[id] = true
+		}
+		m.discovery.skipped[discovery.RawTrackKey(t.Artist, t.Title)] = true
+		m.discovery.skipped[discovery.TrackKey(t.Artist, t.Title)] = true
+
+		if m.discovery.similarity >= discoverySameArtist {
+			return nil, nil
+		}
+		normArtist := discovery.NormalizeArtist(t.Artist)
+		if normArtist == "" {
+			return nil, nil
+		}
+		if m.discovery.dislikedArtists == nil {
+			m.discovery.dislikedArtists = make(map[string]bool)
+		}
+		m.discovery.dislikedArtists[normArtist] = true
+		m.appendLog(fmt.Sprintf("[discovery] excluded disliked artist %q for this session", t.Artist))
+
+		// Purge upcoming queued tracks from this disliked artist strictly after
+		// the currently playing slot so p.Next() advances cleanly.
+		curIdx := -1
+		if m.playerState.Track != nil {
+			curID := views.PlaybackID(*m.playerState.Track)
+			for i, qt := range m.queueTracks {
+				if views.PlaybackID(qt) == curID {
+					curIdx = i
+					break
+				}
+			}
+		}
+		var removeIdxs []int
+		for i := len(m.queueTracks) - 1; i > curIdx; i-- {
+			if discovery.NormalizeArtist(m.queueTracks[i].Artist) == normArtist {
+				m.queueTracks = slices.Delete(m.queueTracks, i, i+1)
+				if i < len(m.queueIDs) {
+					m.queueIDs = slices.Delete(m.queueIDs, i, i+1)
+				}
+				removeIdxs = append(removeIdxs, i)
+			}
+		}
+		if len(removeIdxs) > 0 {
+			m.queue.SetTracks(m.queueTracks)
+			idxs := removeIdxs
+			removeCmd = m.playerCmd(func(p player.Player) error {
+				for _, idx := range idxs {
+					if err := p.RemoveFromQueue(idx); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		remaining := len(m.queueTracks) - 1 - max(curIdx, 0)
+		if m.discovery.autoMode && !m.discovery.refilling && remaining <= discovery.AutoRefillThreshold {
+			m.discovery.refilling = true
+			m.syncDiscoveryView()
+			refillCmd = m.runDiscoverySearch()
+		}
+		return removeCmd, refillCmd
+	}
+	return nil, nil
 }
 
 // startRadioFrom activates radio mode seeded by the given track, replacing
@@ -3084,9 +3402,13 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 		m.lastKey = ""
 		if m.discovery.enabled {
 			// Adjust discovery similarity toward "more similar".
-			m.discovery.similarity = min(1.0, m.discovery.similarity+discoverySimilarityStep)
+			m.discovery.similarity = math.Round(min(1.0, m.discovery.similarity+discoverySimilarityStep)*100) / 100
+			m.discovery.generation++
 			m.syncDiscoveryView()
 			m.appendLog(fmt.Sprintf("[discovery] similarity → %.0f%%", m.discovery.similarity*100))
+			if m.discovery.refilling {
+				return m.runDiscoverySearch()
+			}
 			return nil
 		}
 		return m.adjustVolume(0.05)
@@ -3095,9 +3417,13 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 		m.lastKey = ""
 		if m.discovery.enabled {
 			// Adjust discovery similarity toward "more different".
-			m.discovery.similarity = max(0.0, m.discovery.similarity-discoverySimilarityStep)
+			m.discovery.similarity = math.Round(max(0.0, m.discovery.similarity-discoverySimilarityStep)*100) / 100
+			m.discovery.generation++
 			m.syncDiscoveryView()
 			m.appendLog(fmt.Sprintf("[discovery] similarity → %.0f%%", m.discovery.similarity*100))
+			if m.discovery.refilling {
+				return m.runDiscoverySearch()
+			}
 			return nil
 		}
 		return m.adjustVolume(-0.05)
@@ -3120,13 +3446,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 	case "d":
 		m.lastKey = ""
 		if m.discovery.enabled {
-			// Toggle off.
-			m.discovery.enabled = false
-			m.discovery.seed = nil
-			m.discovery.refilling = false
-			m.discovery.triggeredForID = ""
-			m.syncDiscoveryView()
-			m.appendLog("[discovery] stopped")
+			m.stopDiscovery(true)
 		} else if m.playerState.Track != nil && !m.vibe.PickerActive() {
 			// Open the metric picker; pre-select the closest option to the
 			// current similarity (defaults to 0.7 on first use).
@@ -3135,6 +3455,19 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 				sim = 0.7
 			}
 			m.vibe.ShowPicker(sim)
+		}
+		return nil
+
+	case "D":
+		m.lastKey = ""
+		if m.discovery.enabled {
+			m.discovery.drift = !m.discovery.drift
+			m.syncDiscoveryView()
+			state := "off"
+			if m.discovery.drift {
+				state = "on"
+			}
+			m.appendLog("[discovery] adaptive drift " + state)
 		}
 		return nil
 
@@ -3554,6 +3887,7 @@ func (m *Model) rateSongCmd(t *provider.Track, rating, prev provider.Rating) tea
 	if catalogID == "" {
 		catalogID = t.ID
 	}
+	trackSnap := *t
 	trackID := t.ID
 	title := t.Title
 	prov := m.provider
@@ -3562,7 +3896,7 @@ func (m *Model) rateSongCmd(t *provider.Track, rating, prev provider.Rating) tea
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err := prov.SetSongRating(ctx, catalogID, rating)
-		return rateSongMsg{trackID: trackID, catalogID: catalogID, title: title, rating: rating, prev: prev, err: err, authGen: authGen}
+		return rateSongMsg{trackID: trackID, catalogID: catalogID, title: title, track: trackSnap, rating: rating, prev: prev, err: err, authGen: authGen}
 	}
 }
 
@@ -3637,6 +3971,9 @@ func (m *Model) syncDiscoveryView() {
 		info.Refilling = m.discovery.refilling
 		info.AutoMode = m.discovery.autoMode
 		info.Count = m.discovery.refillCap
+		info.Source = m.discovery.lastSource
+		info.Discovered = m.discovery.discoveredCount
+		info.Drift = m.discovery.drift
 	}
 	m.vibe.SetDiscovery(info)
 }
@@ -3671,366 +4008,129 @@ func (m *Model) purgeSkippedFromQueue() {
 	}
 }
 
-// runDiscoverySearch builds search queries from the seed track and similarity
-// value, fetches results in parallel, and returns a vibeResultMsg tagged as a
-// discovery refill so the model knows not to update the vibe panel state.
+// discoveryLastfmClient returns the read-only Last.fm similarity client when a
+// Last.fm API key is available and discovery is running against a non-local
+// provider.
+func (m *Model) discoveryLastfmClient() discovery.LastfmClient {
+	if m.lastfmClient != nil {
+		return m.lastfmClient
+	}
+	if m.cfg == nil {
+		return nil
+	}
+	key := strings.TrimSpace(m.cfg.GetLastfmAPIKey())
+	if key == "" {
+		return nil
+	}
+	m.lastfmClient = lastfm.NewClient(key, "", "")
+	return m.lastfmClient
+}
+
+// runDiscoverySearch runs the multi-source Discovery v2 recommendation engine
+// in a background goroutine and returns a vibeResultMsg tagged as a discovery
+// refill.
 func (m *Model) runDiscoverySearch() tea.Cmd {
 	if !m.discovery.enabled || m.discovery.seed == nil {
 		return nil
 	}
 	seedSnap := *m.discovery.seed
-	seed := &seedSnap
 	similarity := m.discovery.similarity
 	prov := m.provider
 	authGen := m.authGen
+	discGen := m.discovery.generation
 	refillCap := m.discovery.refillCap
 	if refillCap <= 0 {
-		refillCap = 1
+		refillCap = discovery.DefaultAutoRefillCap
 	}
-	queries := discoveryQueries(seed, similarity)
-	m.appendLog(fmt.Sprintf("[discovery] queries (sim=%.0f%%): %v", similarity*100, queries))
+	if m.discovery.cache == nil {
+		m.discovery.cache = discovery.NewSessionCache()
+	}
+	cache := m.discovery.cache
+	lfm := m.discoveryLastfmClient()
+	planner := m.vibePlanner
 
-	// Snapshot both the skip blacklist and the already-queued set so the
-	// goroutine can filter without racing on the model's maps/slices.
-	exclude := make(map[string]bool, len(m.discovery.skipped)+len(m.queueIDs))
+	// Snapshot exclusion sets, loved seeds, disliked artists, and recency map
+	// so the background goroutine never races with the Bubble Tea loop.
+	excludeIDs := make(map[string]bool, len(m.discovery.skipped)+len(m.discovery.played)+len(m.queueIDs)+2)
+	excludeKeys := make(map[string]bool, len(m.discovery.skipped)+len(m.discovery.played)+len(m.queueTracks)*2+2)
 	for k := range m.discovery.skipped {
-		exclude[k] = true
+		excludeIDs[k] = true
+		excludeKeys[k] = true
+	}
+	for k := range m.discovery.played {
+		excludeIDs[k] = true
+		excludeKeys[k] = true
 	}
 	for _, id := range m.queueIDs {
-		exclude[id] = true
+		excludeIDs[id] = true
 	}
-	// Also exclude by normalised artist||title to catch the same song under
-	// a different ID (e.g. library vs catalog copy).
 	for _, t := range m.queueTracks {
-		exclude[strings.ToLower(t.Artist+"||"+t.Title)] = true
+		if id := views.PlaybackID(t); id != "" {
+			excludeIDs[id] = true
+		}
+		excludeKeys[discovery.RawTrackKey(t.Artist, t.Title)] = true
+		excludeKeys[discovery.TrackKey(t.Artist, t.Title)] = true
 	}
+	if id := views.PlaybackID(seedSnap); id != "" {
+		excludeIDs[id] = true
+	}
+	excludeKeys[discovery.RawTrackKey(seedSnap.Artist, seedSnap.Title)] = true
+	excludeKeys[discovery.TrackKey(seedSnap.Artist, seedSnap.Title)] = true
+
+	disliked := maps.Clone(m.discovery.dislikedArtists)
+	recent := maps.Clone(m.discovery.recentArtists)
+	loved := slices.Clone(m.discovery.lovedSeeds)
+
+	m.appendLog(fmt.Sprintf("[discovery] searching from %s — %s (sim=%.0f%%, limit=%d)",
+		seedSnap.Artist, seedSnap.Title, similarity*100, refillCap))
 
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		type out struct {
-			tracks   []provider.Track
-			warnings []string
-			err      error
-		}
-		chs := make([]chan out, len(queries))
-		for i, q := range queries {
-			ch := make(chan out, 1)
-			chs[i] = ch
-			go func(term string, c chan out) {
-				res, err := prov.Search(ctx, term)
-				if err != nil || res == nil {
-					c <- out{err: err}
-					return
-				}
-				c <- out{tracks: res.Tracks, warnings: res.Warnings}
-			}(q, ch)
-		}
-
-		seen := map[string]bool{}
-		var merged []provider.Track
-		var reasons []string
-		for _, ch := range chs {
-			r := <-ch
-			if r.err != nil {
-				reasons = append(reasons, r.err.Error())
-			}
-			reasons = append(reasons, r.warnings...)
-			for _, t := range r.tracks {
-				id := views.PlaybackID(t)
-				key := strings.ToLower(t.Artist + "||" + t.Title)
-				if exclude[id] || exclude[key] {
-					continue // already queued, skipped, or blacklisted
-				}
-				// A search for the artist's name also matches other artists'
-				// songs (covers, titles containing the name).
-				if similarity >= discoverySameArtist && !sameArtist(seed.Artist, t.Artist) {
-					continue
-				}
-				if !seen[key] {
-					seen[key] = true
-					merged = append(merged, t)
-				}
-			}
-		}
-
-		rand.Shuffle(len(merged), func(i, j int) { //nolint:gosec
-			merged[i], merged[j] = merged[j], merged[i]
+		res, err := discovery.Recommend(ctx, discovery.Request{
+			Seed:            seedSnap,
+			LovedSeeds:      loved,
+			Similarity:      similarity,
+			Limit:           refillCap,
+			ExcludeIDs:      excludeIDs,
+			ExcludeKeys:     excludeKeys,
+			DislikedArtists: disliked,
+			RecentArtists:   recent,
+			Provider:        prov,
+			Lastfm:          lfm,
+			AIPlanner:       planner,
+			Cache:           cache,
 		})
-		if len(merged) > refillCap {
-			merged = merged[:refillCap]
-		}
-		if len(merged) == 0 {
-			reasons := dedupeStrings(reasons)
-			if len(reasons) == 0 {
-				return vibeResultMsg{discovery: true, authGen: authGen, err: errors.New("no results")}
-			}
+		if err != nil {
 			return vibeResultMsg{
-				discovery: true,
-				authGen:   authGen,
-				err:       fmt.Errorf("no results (%s)", strings.Join(reasons, "; ")),
-				warnings:  reasons,
+				discovery:    true,
+				discoveryGen: discGen,
+				authGen:      authGen,
+				err:          err,
+				warnings:     res.Warnings,
 			}
 		}
-		return vibeResultMsg{discovery: true, authGen: authGen, tracks: merged, warnings: dedupeStrings(reasons)}
+		return vibeResultMsg{
+			discovery:       true,
+			discoveryGen:    discGen,
+			discoverySource: res.Summary,
+			authGen:         authGen,
+			tracks:          res.Tracks,
+			warnings:        res.Warnings,
+		}
 	}
 }
 
 // sameArtist reports whether a result's artist credit matches the seed's.
-// Whole-word containment either way keeps collaborations: a "Daft Punk &
-// Pharrell Williams" seed keeps "Daft Punk" tracks, and a "Daft Punk" seed
-// keeps "Daft Punk feat. Julian Casablancas", but "Yes" does not match
-// "Bad Eyes".
 func sameArtist(seed, artist string) bool {
-	seed = strings.ToLower(strings.TrimSpace(seed))
-	artist = strings.ToLower(strings.TrimSpace(artist))
-	if seed == "" || artist == "" {
-		return false
-	}
-	return containsWords(seed, artist) || containsWords(artist, seed)
+	return discovery.SameArtist(seed, artist)
 }
 
-// containsWords reports whether sub occurs in s on word boundaries.
-func containsWords(s, sub string) bool {
-	isWord := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
-	for i := 0; i <= len(s)-len(sub); {
-		j := strings.Index(s[i:], sub)
-		if j < 0 {
-			return false
-		}
-		start, end := i+j, i+j+len(sub)
-		before, _ := utf8.DecodeLastRuneInString(s[:start])
-		after, _ := utf8.DecodeRuneInString(s[end:])
-		if (start == 0 || !isWord(before)) && (end == len(s) || !isWord(after)) {
-			return true
-		}
-		_, size := utf8.DecodeRuneInString(s[start:])
-		i = start + size
-	}
-	return false
-}
-
-// discoveryQueries returns search terms based on seed + similarity.
-// similarity 1.0 = same artist; 0.0 = completely random genre exploration.
-//
-// Apple Music's catalog search is artist/title indexed; bare genre strings
-// ("indie", "r&b playlist") rarely match songs. Instead we always build
-// queries from artist names — either the seed artist or curated artists that
-// are representative of the seed's genre or adjacent genres.
+// discoveryQueries delegates to discovery.FallbackQueries for tests and
+// callers inspecting the fallback query generator.
 func discoveryQueries(seed *provider.Track, similarity float64) []string {
-	artist := seed.Artist
-	album := seed.Album
-
-	// Resolve the primary genre from the track metadata.  Apple Music often
-	// appends the catch-all "Music" genre; skip it when a more specific tag
-	// is available.
-	genre := ""
-	for _, g := range seed.Genres {
-		if g != "Music" && g != "" {
-			genre = g
-			break
-		}
-	}
-
-	// genrePool returns a randomised slice of artist names that are
-	// representative of the given Apple Music genre string (case-insensitive
-	// prefix match).  Falls back to a broad alternative/indie pool.
-	pool := discoveryArtistPool(genre)
-
-	// pick selects n distinct random elements from pool, avoiding `exclude`.
-	pick := func(n int, exclude ...string) []string {
-		excl := make(map[string]bool, len(exclude))
-		for _, e := range exclude {
-			excl[strings.ToLower(e)] = true
-		}
-		// Shuffle a copy so each call produces different results.
-		shuffled := make([]string, len(pool))
-		copy(shuffled, pool)
-		rand.Shuffle(len(shuffled), func(i, j int) { //nolint:gosec
-			shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
-		})
-		var out []string
-		for _, a := range shuffled {
-			if !excl[strings.ToLower(a)] {
-				out = append(out, a)
-				if len(out) == n {
-					break
-				}
-			}
-		}
-		return out
-	}
-
-	switch {
-	case similarity >= discoverySameArtist:
-		// Same-artist focus: search the artist directly, plus a specific album
-		// when available for breadth across their catalogue. No pool artists:
-		// one would end up in the refill after the shuffle.
-		qs := []string{artist}
-		if album != "" {
-			qs = append(qs, artist+" "+album)
-		}
-		return qs
-
-	case similarity >= 0.65:
-		// Seed artist + a couple of related artists from the same genre.
-		qs := []string{artist}
-		qs = append(qs, pick(2, artist)...)
-		return qs
-
-	case similarity >= 0.45:
-		// Genre-focused: seed artist as anchor + 2–3 artists from same pool.
-		qs := []string{artist}
-		qs = append(qs, pick(3, artist)...)
-		return qs
-
-	case similarity >= 0.20:
-		// Exploration: seed genre pool + one artist from an adjacent genre.
-		adj := discoveryArtistPool(discoveryAdjacentGenre(genre))
-		qs := pick(2, artist)
-		// Pick one from adjacent pool.
-		rand.Shuffle(len(adj), func(i, j int) { adj[i], adj[j] = adj[j], adj[i] }) //nolint:gosec
-		if len(adj) > 0 {
-			qs = append(qs, adj[0])
-		}
-		return qs
-
-	default:
-		// Pure discovery: three artists from two completely random genre pools.
-		genres := []string{
-			"Electronic", "Jazz", "Hip-Hop/Rap", "R&B/Soul",
-			"Folk", "Classical", "Country", "Reggae",
-		}
-		rand.Shuffle(len(genres), func(i, j int) { genres[i], genres[j] = genres[j], genres[i] }) //nolint:gosec
-		p1 := discoveryArtistPool(genres[0])
-		p2 := discoveryArtistPool(genres[1])
-		rand.Shuffle(len(p1), func(i, j int) { p1[i], p1[j] = p1[j], p1[i] }) //nolint:gosec
-		rand.Shuffle(len(p2), func(i, j int) { p2[i], p2[j] = p2[j], p2[i] }) //nolint:gosec
-		var qs []string
-		if len(p1) > 0 {
-			qs = append(qs, p1[0])
-		}
-		if len(p2) > 0 {
-			qs = append(qs, p2[0])
-		}
-		if len(p1) > 1 {
-			qs = append(qs, p1[1])
-		}
-		return qs
-	}
-}
-
-// discoveryAdjacentGenre returns a genre that is stylistically adjacent to g.
-func discoveryAdjacentGenre(g string) string {
-	adjacency := map[string]string{
-		"alternative": "Electronic",
-		"indie":       "Folk",
-		"electronic":  "Alternative",
-		"pop":         "R&B/Soul",
-		"hip-hop":     "R&B/Soul",
-		"r&b":         "Hip-Hop/Rap",
-		"folk":        "Alternative",
-		"jazz":        "Soul",
-		"soul":        "Jazz",
-		"rock":        "Alternative",
-		"metal":       "Rock",
-		"classical":   "Jazz",
-		"country":     "Folk",
-	}
-	low := strings.ToLower(g)
-	for k, v := range adjacency {
-		if strings.Contains(low, k) {
-			return v
-		}
-	}
-	return "Electronic" // safe fallback
-}
-
-// discoveryArtistPool returns a curated list of artist names that are
-// representative of g (matched by case-insensitive substring).
-// Apple Music search resolves artist names to tracks reliably.
-func discoveryArtistPool(g string) []string {
-	low := strings.ToLower(g)
-
-	type genreEntry struct {
-		key     string
-		artists []string
-	}
-	entries := []genreEntry{
-		{"alternative", []string{
-			"Radiohead", "The National", "Pixies", "Sonic Youth", "Pavement",
-			"Dinosaur Jr", "Built to Spill", "Guided by Voices", "Yo La Tengo",
-			"My Bloody Valentine", "Slowdive", "Ride", "Mazzy Star", "Neutral Milk Hotel",
-		}},
-		{"indie", []string{
-			"Bon Iver", "Fleet Foxes", "Arcade Fire", "Modest Mouse", "Death Cab for Cutie",
-			"Sufjan Stevens", "Bright Eyes", "Phosphorescent", "Big Thief", "Phoebe Bridgers",
-			"Waxahatchee", "Angel Olsen", "Sharon Van Etten", "Hand Habits", "Hazel English",
-		}},
-		{"electronic", []string{
-			"Four Tet", "Burial", "Aphex Twin", "Caribou", "James Blake",
-			"Boards of Canada", "Massive Attack", "Portishead", "Thom Yorke",
-			"Floating Points", "Jon Hopkins", "Nils Frahm", "Nicolas Jaar", "Arca",
-		}},
-		{"pop", []string{
-			"Lorde", "Lana Del Rey", "Grimes", "FKA twigs", "Charli XCX",
-			"Caroline Polachek", "Carly Rae Jepsen", "Perfume Genius", "Weyes Blood", "Aldous Harding",
-		}},
-		{"hip-hop", []string{
-			"Kendrick Lamar", "Frank Ocean", "Tyler the Creator", "Danny Brown", "Vince Staples",
-			"JPEGMAFIA", "Denzel Curry", "Little Simz", "Injury Reserve", "billy woods",
-		}},
-		{"r&b", []string{
-			"Frank Ocean", "SZA", "Blood Orange", "Solange", "Kelela",
-			"Syd", "Moses Sumney", "Sampha", "NAO", "Tirzah",
-		}},
-		{"folk", []string{
-			"Iron & Wine", "Gillian Welch", "Jason Isbell", "Phosphorescent", "Gregory Alan Isakov",
-			"Josh Ritter", "Anaïs Mitchell", "The Tallest Man on Earth", "Nick Drake", "John Martyn",
-		}},
-		{"jazz", []string{
-			"Brad Mehldau", "Nubya Garcia", "Kamasi Washington", "Snarky Puppy", "Thundercat",
-			"Makaya McCraven", "Sons of Kemet", "Shabaka Hutchings", "Charles Mingus", "Bill Evans",
-		}},
-		{"soul", []string{
-			"Leon Bridges", "Nathaniel Rateliff", "Anderson Paak", "Charles Bradley",
-			"Sharon Jones", "Michael Kiwanuka", "Lianne La Havas", "Durand Jones",
-		}},
-		{"rock", []string{
-			"Wilco", "The War on Drugs", "Kurt Vile", "Spoon", "Parquet Courts",
-			"Drive-By Truckers", "Steve Gunn", "Jeff Tweedy", "Ty Segall", "Thee Oh Sees",
-		}},
-		{"metal", []string{
-			"Mastodon", "Baroness", "Converge", "Neurosis", "Pallbearer",
-			"Inter Arma", "Bell Witch", "Deafheaven", "Wolves in the Throne Room",
-		}},
-		{"classical", []string{
-			"Nils Frahm", "Max Richter", "Johann Johannsson", "Ólafur Arnalds",
-			"Lubomyr Melnyk", "Dustin O'Halloran", "Ryuichi Sakamoto",
-		}},
-		{"country", []string{
-			"Sturgill Simpson", "Chris Stapleton", "Jason Isbell", "Colter Wall",
-			"Tyler Childers", "Charley Crockett", "Nikki Lane", "Margo Price",
-		}},
-		{"reggae", []string{
-			"Bob Marley", "Toots and the Maytals", "Peter Tosh", "Lee Scratch Perry",
-			"Burning Spear", "Steel Pulse", "The Congos",
-		}},
-	}
-
-	for _, e := range entries {
-		if strings.Contains(low, e.key) {
-			return e.artists
-		}
-	}
-
-	// Broad fallback used when the genre is unknown.
-	return []string{
-		"Radiohead", "Bon Iver", "The National", "Fleet Foxes", "Arcade Fire",
-		"Sufjan Stevens", "Bright Eyes", "James Blake", "Four Tet", "Caribou",
-		"Big Thief", "Phoebe Bridgers", "Angel Olsen", "Weyes Blood", "Wilco",
-	}
+	return discovery.FallbackQueries(seed, similarity)
 }
 
 func (m *Model) togglePlayPause() tea.Cmd {

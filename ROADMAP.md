@@ -11,7 +11,7 @@ This document tracks implemented milestones and planned features for **vibez**.
 - **10-band Parametric Equalizer (`e`)** — real-time native biquad / GStreamer filtering persisted to config
 - **Synced Lyrics (`y`)** — LRCLIB integration with line & word highlighting and lyric-to-timestamp seeking
 - **AI-powered Vibe Mode (`v`)** — automatic detection of local LLM runtimes (Ollama, LM Studio, `llama.cpp`) with transparent fallback to the built-in keyword mood planner
-- **Discovery (`d`) & Radio (`R`) Modes** — adjustable similarity engine and track-seeded endless stations
+- **Discovery (`d`) & Radio (`R`) Modes** — multi-source similarity engine (Apple Music Similar Artists & Stations, Last.fm similarity/tags, offline `--local` scoring, adaptive drift, and live `f`/`x` feedback) plus track-seeded endless stations
 - **System Integration** — Linux MPRIS D-Bus + desktop icon/entry, Windows SMTC, Discord Rich Presence, Last.fm scrobbling, opt-in standalone desktop notifications (`--notifications`), `--demo` mode, custom JSON themes, and verified SHA-256 self-updater
 
 ---

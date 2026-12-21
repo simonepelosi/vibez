@@ -432,6 +432,16 @@ func (c *Config) SetRuntimeLastfmCredentials(apiKey, apiSecret string) {
 	}
 }
 
+// GetLastfmAPIKey returns the configured or build-embedded Last.fm API key safely.
+func (c *Config) GetLastfmAPIKey() string {
+	if c == nil {
+		return ""
+	}
+	c.tokenMu.RLock()
+	defer c.tokenMu.RUnlock()
+	return c.LastfmAPIKey
+}
+
 func (c *Config) forPersistence() *Config {
 	c.tokenMu.RLock()
 	defer c.tokenMu.RUnlock()

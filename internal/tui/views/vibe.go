@@ -36,6 +36,9 @@ type DiscoveryInfo struct {
 	Refilling  bool    // background search in progress
 	AutoMode   bool    // true = continuous auto-refill; false = one-shot
 	Count      int     // songs per discovery cycle
+	Source     string  // human-readable provenance of last refill (e.g. "Apple similar · Last.fm")
+	Discovered int     // total tracks queued in this discovery session
+	Drift      bool    // true when adaptive seed drift is enabled
 }
 
 // DiscoveryMetricSelectedMsg is dispatched when the user picks a similarity
@@ -512,19 +515,32 @@ func (v *VibeModel) Lines(w, h, step int) []string {
 		labelStyle := lipgloss.NewStyle().Foreground(labelColor)
 
 		bearStatus := bear + " "
-		if d.Refilling {
+		switch {
+		case d.Refilling:
 			bearStatus += primary.Render("queuing next…")
-		} else {
+		case d.Discovered > 0:
+			bearStatus += muted.Render(fmt.Sprintf("listening… · +%d queued", d.Discovered))
+		default:
 			bearStatus += muted.Render("listening…")
 		}
 
 		var modeStr string
 		if d.AutoMode {
-			modeStr = muted.Render("Mode  ") + accent.Render("auto")
+			modeLabel := "auto"
+			if d.Drift {
+				modeLabel += " · drift"
+			}
+			modeStr = muted.Render("Mode  ") + accent.Render(modeLabel)
 		} else {
 			modeStr = muted.Render("Mode  ") + accent.Render(fmt.Sprintf("%d song", d.Count))
 			if d.Count != 1 {
 				modeStr += accent.Render("s")
+			}
+		}
+		if d.Source != "" {
+			avail := w - 4 - lipgloss.Width(modeStr) - 3
+			if avail >= 8 {
+				modeStr += muted.Render(" · " + clip(d.Source, avail))
 			}
 		}
 
@@ -539,7 +555,8 @@ func (v *VibeModel) Lines(w, h, step int) []string {
 			bearStatus,
 			"",
 			keySt.Render("+") + muted.Render(" similar") +
-				"  " + keySt.Render("-") + muted.Render(" different") +
+				"  " + keySt.Render("-") + muted.Render(" diff") +
+				"  " + keySt.Render("D") + muted.Render(" drift") +
 				"  " + keySt.Render("d") + muted.Render(" stop"),
 		}
 

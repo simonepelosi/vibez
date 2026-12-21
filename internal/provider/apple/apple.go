@@ -2426,3 +2426,132 @@ func (a *AppleProvider) GetCatalogTracks(ctx context.Context, ids []string) ([]p
 	}
 	return tracks, nil
 }
+
+const maxSimilarLimit = 25
+
+// GetSongArtistID resolves the primary catalog artist ID for a song (accepting
+// either a catalog song ID or a library "i.*" song ID).
+func (a *AppleProvider) GetSongArtistID(ctx context.Context, songID string) (string, error) {
+	if err := validateResourceID(songID); err != nil {
+		return "", fmt.Errorf("GetSongArtistID: %w", err)
+	}
+	catalogID := songID
+	if strings.HasPrefix(catalogID, "i.") {
+		resolved, err := a.resolveCatalogSongID(ctx, catalogID)
+		if err != nil {
+			return "", fmt.Errorf("GetSongArtistID: %w", err)
+		}
+		catalogID = resolved
+	}
+	sf, err := a.storefront(ctx)
+	if err != nil {
+		return "", fmt.Errorf("GetSongArtistID: %w", err)
+	}
+	ep := fmt.Sprintf("/catalog/%s/songs/%s?include=artists", sf, url.PathEscape(catalogID))
+	req, err := a.newRequest(ctx, http.MethodGet, ep)
+	if err != nil {
+		return "", fmt.Errorf("GetSongArtistID: %w", err)
+	}
+	var resp struct {
+		Data []struct {
+			Relationships struct {
+				Artists struct {
+					Data []artistResource `json:"data"`
+				} `json:"artists"`
+			} `json:"relationships"`
+		} `json:"data"`
+	}
+	if err := a.do(req, &resp); err != nil {
+		return "", fmt.Errorf("GetSongArtistID: %w", err)
+	}
+	if len(resp.Data) == 0 || len(resp.Data[0].Relationships.Artists.Data) == 0 {
+		return "", fmt.Errorf("GetSongArtistID: no artist relationship for %q", provider.Clean(catalogID))
+	}
+	artistID := resp.Data[0].Relationships.Artists.Data[0].ID
+	if err := validateResourceID(artistID); err != nil {
+		return "", fmt.Errorf("GetSongArtistID: %w", err)
+	}
+	return artistID, nil
+}
+
+// GetSimilarArtists returns Apple Music's catalog similar artists for artistID.
+func (a *AppleProvider) GetSimilarArtists(ctx context.Context, artistID string, limit int) ([]provider.Artist, error) {
+	if err := validateResourceID(artistID); err != nil {
+		return nil, fmt.Errorf("GetSimilarArtists: %w", err)
+	}
+	if limit <= 0 {
+		limit = 15
+	}
+	if limit > maxSimilarLimit {
+		limit = maxSimilarLimit
+	}
+	sf, err := a.storefront(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("GetSimilarArtists: %w", err)
+	}
+	ep := fmt.Sprintf("/catalog/%s/artists/%s/view/similar-artists?limit=%d", sf, url.PathEscape(artistID), limit)
+	req, err := a.newRequest(ctx, http.MethodGet, ep)
+	if err != nil {
+		return nil, fmt.Errorf("GetSimilarArtists: %w", err)
+	}
+	var resp struct {
+		Data []artistResource `json:"data"`
+	}
+	if err := a.do(req, &resp); err != nil {
+		return nil, fmt.Errorf("GetSimilarArtists: %w", err)
+	}
+	out := make([]provider.Artist, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		if validateResourceID(r.ID) != nil {
+			continue
+		}
+		name := strings.TrimSpace(provider.Clean(r.Attributes.Name))
+		if name == "" {
+			continue
+		}
+		out = append(out, provider.Artist{ID: r.ID, Name: name})
+	}
+	return out, nil
+}
+
+// GetSimilarArtistsForSong resolves the song's primary catalog artist and
+// returns Apple Music's catalog similar artists for that artist.
+func (a *AppleProvider) GetSimilarArtistsForSong(ctx context.Context, songID string, limit int) ([]provider.Artist, error) {
+	artistID, err := a.GetSongArtistID(ctx, songID)
+	if err != nil {
+		return nil, err
+	}
+	return a.GetSimilarArtists(ctx, artistID, limit)
+}
+
+// GetArtistTopSongs returns the catalog artist's top playable songs.
+func (a *AppleProvider) GetArtistTopSongs(ctx context.Context, artistID string, limit int) ([]provider.Track, error) {
+	if err := validateResourceID(artistID); err != nil {
+		return nil, fmt.Errorf("GetArtistTopSongs: %w", err)
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > maxSimilarLimit {
+		limit = maxSimilarLimit
+	}
+	sf, err := a.storefront(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("GetArtistTopSongs: %w", err)
+	}
+	ep := withAudioVariants(fmt.Sprintf("/catalog/%s/artists/%s/view/top-songs?limit=%d", sf, url.PathEscape(artistID), limit))
+	var resp struct {
+		Data []songResource `json:"data"`
+	}
+	if _, err := a.getExtended(ctx, a.newRequest, ep, &resp); err != nil {
+		return nil, fmt.Errorf("GetArtistTopSongs: %w", err)
+	}
+	out := make([]provider.Track, 0, len(resp.Data))
+	for _, s := range resp.Data {
+		if s.Attributes.PlayParams == nil || s.Attributes.PlayParams.Kind != "song" {
+			continue
+		}
+		out = append(out, toTrack(s))
+	}
+	return out, nil
+}
