@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.10] — 2026-12-21
+
+### Fixed
+- **Apple Music plays missing from the Recently Played shelf (#308, refs #298)** — play activity events now include the source album, playlist, or station (`container-type`, `container-ids`, and `feature-name`, matching MusicKit JS v3) tracked per queue entry across search, feed, library playlists, station radio refills, and duplicate/moved queue items, while skipping internal `vibez:` IDs such as favorites (thanks to `@ianswope`).
+- **Consecutive plays of the same track reported as one session (#310)** — tracks a monotonic `PlayID` in player state so repeating or re-playing the same song starts a new `PLAY_START`/`PLAY_END` session instead of merging into the previous one (thanks to `@ianswope`).
+- **Unavailable tracks looping under repeat or shuffle (#309)** — tracks failed IDs for the duration of an automatic skip chain so `repeat-one` moves past unavailable songs, `repeat-all` wraps at most once to find a playable track and stops if none are playable, mid-chain shuffle resets don't revisit earlier failures, and fresh manual plays still start clean with the repeat setting preserved (thanks to `@ianswope`).
+
 ## [2.3.9] — 2026-12-17
 
 ### Added
