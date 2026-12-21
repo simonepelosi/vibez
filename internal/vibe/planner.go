@@ -953,7 +953,7 @@ func (p *OpenAICompatPlanner) Plan(ctx context.Context, req PlanRequest) (*VibeP
 // Backend to "llamacpp" / "llama.cpp" / "llama-server" (which defaults to
 // 127.0.0.1:8080) or set Endpoint explicitly.
 type DetectOptions struct {
-	Backend       string // "auto" (default), "apple-fm", "omp", "ollama", "lmstudio", "llamacpp", "claude", "gemini", "gemini-acp", "codex", "codex-acp", "copilot", "opencode", "opencode-acp", "claude-agent-acp", "llm", "openai", "keyword"
+	Backend       string // "auto" (default), "apple-fm", "omp", "ollama", "lmstudio", "llamacpp", "claude", "gemini", "gemini-acp", "codex", "codex-acp", "copilot", "opencode", "opencode-acp", "llm", "openai", "keyword"
 	Model         string
 	Endpoint      string
 	AllowRemote   bool          // when false (default), only loopback runtime URLs are permitted
@@ -1021,35 +1021,39 @@ func DetectPlanner(ctx context.Context, opts DetectOptions) Planner {
 		return &KeywordAgent{}
 	}
 
-	if !opts.DisableCLI {
-		if acpAgent := NormalizeACPBackend(backend); acpAgent != "" {
-			if bin, err := acpLookup(acpAgent); err == nil && bin != "" {
+	if acpAgent := NormalizeACPBackend(backend); acpAgent != "" {
+		if opts.DisableCLI {
+			return &KeywordAgent{}
+		}
+		if bin, err := acpLookup(acpAgent); err == nil && bin != "" {
+			return &ACPPlanner{
+				Agent:      acpAgent,
+				BinaryPath: bin,
+				Model:      opts.Model,
+				Timeout:    opts.PlanTimeout,
+				Pool:       opts.ACPPool,
+			}
+		}
+		return &KeywordAgent{}
+	}
+	if cliAgent := NormalizeCLIAgent(backend); cliAgent != "" {
+		if opts.DisableCLI {
+			return &KeywordAgent{}
+		}
+		if bin, err := lookup(cliAgent); err == nil && bin != "" {
+			if opts.UseACP && SupportsACP(cliAgent) {
 				return &ACPPlanner{
-					Agent:      acpAgent,
-					BinaryPath: bin,
-					Model:      opts.Model,
-					Timeout:    opts.PlanTimeout,
-					Pool:       opts.ACPPool,
+					Agent:         cliAgent,
+					BinaryPath:    bin,
+					Model:         opts.Model,
+					Timeout:       opts.PlanTimeout,
+					Pool:          opts.ACPPool,
+					FallbackToCLI: true,
 				}
 			}
-			return &KeywordAgent{}
+			return &CLIPlanner{Agent: cliAgent, BinaryPath: bin, Model: opts.Model, Timeout: opts.PlanTimeout}
 		}
-		if cliAgent := NormalizeCLIAgent(backend); cliAgent != "" {
-			if bin, err := lookup(cliAgent); err == nil && bin != "" {
-				if opts.UseACP && SupportsACP(cliAgent) {
-					return &ACPPlanner{
-						Agent:         cliAgent,
-						BinaryPath:    bin,
-						Model:         opts.Model,
-						Timeout:       opts.PlanTimeout,
-						Pool:          opts.ACPPool,
-						FallbackToCLI: true,
-					}
-				}
-				return &CLIPlanner{Agent: cliAgent, BinaryPath: bin, Model: opts.Model, Timeout: opts.PlanTimeout}
-			}
-			return &KeywordAgent{}
-		}
+		return &KeywordAgent{}
 	}
 
 	switch backend {

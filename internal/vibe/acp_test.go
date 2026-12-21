@@ -72,10 +72,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	advertiseClose := os.Getenv("VIBE_FAKE_NO_CLOSE") != "1"
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 512*1024)
 	sessionSeq := 0
 	initCount := 0
+	closeCount := 0
 	permOutcome := "none"
 	fsErrorCode := 0
 
@@ -91,12 +93,17 @@ func main() {
 		switch msg.Method {
 		case "initialize":
 			initCount++
+			caps := map[string]any{}
+			if advertiseClose {
+				caps["sessionCapabilities"] = map[string]any{"close": map[string]any{}}
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
 				"result": map[string]any{
-					"protocolVersion": 1,
-					"agentInfo":       map[string]string{"name": "fake-acp"},
+					"protocolVersion":   1,
+					"agentCapabilities": caps,
+					"agentInfo":         map[string]string{"name": "fake-acp"},
 				},
 			})
 
@@ -108,6 +115,14 @@ func main() {
 				"result": map[string]any{
 					"sessionId": fmt.Sprintf("sess-%d", sessionSeq),
 				},
+			})
+
+		case "session/close":
+			closeCount++
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]any{},
 			})
 
 		case "session/set_model":
@@ -131,11 +146,13 @@ func main() {
 				promptText = p.Prompt[0].Text
 			}
 			if strings.Contains(promptText, "TRIGGER_HANG") {
-				time.Sleep(10 * time.Second)
+				if marker := os.Getenv("VIBE_FAKE_HANG_MARKER"); marker != "" {
+					_ = os.WriteFile(marker, []byte("in-prompt"), 0o600)
+				}
+				time.Sleep(15 * time.Second)
 				return
 			}
 			if strings.Contains(promptText, "TRIGGER_PERM_AND_FS") {
-				// Send permission request and fs callback; wait for both client responses.
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      "perm-1",
@@ -180,7 +197,7 @@ func main() {
 				}
 			}
 
-			exp := fmt.Sprintf("pid=%d init=%d sess=%d perm=%s fs=%d", os.Getpid(), initCount, sessionSeq, permOutcome, fsErrorCode)
+			exp := fmt.Sprintf("pid=%d init=%d sess=%d closed=%d perm=%s fs=%d", os.Getpid(), initCount, sessionSeq, closeCount, permOutcome, fsErrorCode)
 			planJSON, _ := json.Marshal(map[string]any{
 				"action":         "play_now",
 				"explanation":    exp,
@@ -190,7 +207,6 @@ func main() {
 				"seed_tracks":    []map[string]string{{"artist": "Boards of Canada", "title": "Roygbiv"}},
 				"search_queries": []string{"warm idm ambient"},
 			})
-			// Stream the JSON across two chunks to verify chunk assembly.
 			half := len(planJSON) / 2
 			send(map[string]any{
 				"jsonrpc": "2.0",
@@ -235,9 +251,9 @@ func TestNormalizeACPBackendAndSupportsACP(t *testing.T) {
 		"gemini-acp":       "gemini",
 		"GEMINI-ACP":       "gemini",
 		"opencode-acp":     "opencode",
-		"claude-acp":       "claude-agent-acp",
-		"claude-agent-acp": "claude-agent-acp",
 		"codex-acp":        "codex-acp",
+		"claude-acp":       "",
+		"claude-agent-acp": "",
 		"gemini":           "",
 		"ollama":           "",
 	}
@@ -246,13 +262,15 @@ func TestNormalizeACPBackendAndSupportsACP(t *testing.T) {
 			t.Errorf("NormalizeACPBackend(%q) = %q, want %q", in, got, want)
 		}
 	}
-	for _, agent := range []string{"gemini", "opencode", "claude-agent-acp", "codex-acp"} {
+	for _, agent := range []string{"gemini", "opencode", "codex-acp"} {
 		if !SupportsACP(agent) {
 			t.Errorf("SupportsACP(%q) = false, want true", agent)
 		}
 	}
-	if SupportsACP("ollama") || SupportsACP("llm") {
-		t.Error("expected ollama and llm not to report SupportsACP")
+	for _, unsupported := range []string{"ollama", "llm", "claude", "claude-agent-acp"} {
+		if SupportsACP(unsupported) {
+			t.Errorf("SupportsACP(%q) = true, want false", unsupported)
+		}
 	}
 }
 
@@ -292,15 +310,26 @@ func TestPrepareACPInvocation_HermeticPerAgent(t *testing.T) {
 		}
 	})
 
-	t.Run("codex-acp isolates CODEX_HOME", func(t *testing.T) {
+	t.Run("codex-acp isolates CODEX_HOME with read-only sandbox config", func(t *testing.T) {
 		tmp := t.TempDir()
 		_, env, err := prepareACPInvocation("codex-acp", tmp, "")
 		if err != nil {
 			t.Fatalf("prepareACPInvocation(codex-acp): %v", err)
 		}
-		wantEnv := "CODEX_HOME=" + filepath.Join(tmp, "codex-home")
+		isolatedHome := filepath.Join(tmp, "codex-home")
+		wantEnv := "CODEX_HOME=" + isolatedHome
 		if !slices.Contains(env, wantEnv) {
 			t.Errorf("codex-acp env = %v, want %q", env, wantEnv)
+		}
+		cfgRaw, err := os.ReadFile(filepath.Join(isolatedHome, "config.toml")) //nolint:gosec // test temp file
+		if err != nil {
+			t.Fatalf("read isolated codex config.toml: %v", err)
+		}
+		cfgText := string(cfgRaw)
+		for _, want := range []string{`sandbox_mode = "read-only"`, `approval_policy = "untrusted"`, `[mcp_servers]`} {
+			if !strings.Contains(cfgText, want) {
+				t.Errorf("codex-acp config.toml missing %q:\n%s", want, cfgText)
+			}
 		}
 	})
 
@@ -311,7 +340,7 @@ func TestPrepareACPInvocation_HermeticPerAgent(t *testing.T) {
 	})
 }
 
-func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
+func TestACPPool_WarmReuse_SessionClose_PermissionDeny_And_IdleReap(t *testing.T) {
 	fakeBin := buildFakeBinary(t, "fake-acp", fakeACPAgentSrc)
 	pool := NewACPPool(200 * time.Millisecond)
 	defer pool.Close()
@@ -335,8 +364,8 @@ func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Plan failed: %v", err)
 	}
-	if !strings.Contains(plan1.Explanation, "init=1 sess=1") {
-		t.Fatalf("plan1 explanation = %q, want init=1 sess=1", plan1.Explanation)
+	if !strings.Contains(plan1.Explanation, "init=1 sess=1 closed=0") {
+		t.Fatalf("plan1 explanation = %q, want init=1 sess=1 closed=0", plan1.Explanation)
 	}
 	if !strings.Contains(plan1.Explanation, "perm=selected:deny-1") {
 		t.Errorf("plan1 did not reject permission request: %q", plan1.Explanation)
@@ -351,7 +380,8 @@ func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
 		t.Fatalf("ActiveWorkers() = %d, want 1", pool.ActiveWorkers())
 	}
 
-	// Second prompt: reuses the SAME warm process (same pid, init still 1, sess=2).
+	// Second prompt: reuses the SAME warm process (same pid, init still 1, sess=2)
+	// and observes that sess-1 was closed via session/close (closed=1).
 	plan2, err := planner.Plan(context.Background(), PlanRequest{
 		Prompt:     "ambient focus",
 		PlayerIdle: true,
@@ -364,8 +394,8 @@ func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
 	if pid1 != pid2 {
 		t.Errorf("expected warm process reuse: pid1=%s pid2=%s", pid1, pid2)
 	}
-	if !strings.Contains(plan2.Explanation, "init=1 sess=2") {
-		t.Errorf("plan2 explanation = %q, want init=1 sess=2", plan2.Explanation)
+	if !strings.Contains(plan2.Explanation, "init=1 sess=2 closed=1") {
+		t.Errorf("plan2 explanation = %q, want init=1 sess=2 closed=1", plan2.Explanation)
 	}
 
 	// Wait past IdleTTL (200ms) and verify the idle reaper tears down the worker.
@@ -377,7 +407,7 @@ func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
 		t.Fatalf("ActiveWorkers() after idle TTL = %d, want 0", got)
 	}
 
-	// Third prompt after idle reap spawns a fresh worker (new pid, init=1 sess=1).
+	// Third prompt after idle reap spawns a fresh worker (new pid, init=1 sess=1 closed=0).
 	plan3, err := planner.Plan(context.Background(), PlanRequest{
 		Prompt:     "rainy jazz",
 		PlayerIdle: true,
@@ -385,8 +415,32 @@ func TestACPPool_WarmReuse_PermissionDeny_And_IdleReap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third Plan after idle reap failed: %v", err)
 	}
-	if !strings.Contains(plan3.Explanation, "init=1 sess=1") {
-		t.Errorf("plan3 after reap explanation = %q, want init=1 sess=1", plan3.Explanation)
+	if !strings.Contains(plan3.Explanation, "init=1 sess=1 closed=0") {
+		t.Errorf("plan3 after reap explanation = %q, want init=1 sess=1 closed=0", plan3.Explanation)
+	}
+}
+
+func TestACPPool_SkipsSessionCloseWhenNotAdvertised(t *testing.T) {
+	fakeBin := buildFakeBinary(t, "fake-acp-noclose", fakeACPAgentSrc)
+	t.Setenv("VIBE_FAKE_NO_CLOSE", "1")
+	pool := NewACPPool(5 * time.Second)
+	defer pool.Close()
+
+	planner := &ACPPlanner{
+		Agent:      "opencode",
+		BinaryPath: fakeBin,
+		Timeout:    5 * time.Second,
+		Pool:       pool,
+	}
+	if _, err := planner.Plan(context.Background(), PlanRequest{Prompt: "first", PlayerIdle: true}); err != nil {
+		t.Fatalf("first Plan failed: %v", err)
+	}
+	plan2, err := planner.Plan(context.Background(), PlanRequest{Prompt: "second", PlayerIdle: true})
+	if err != nil {
+		t.Fatalf("second Plan failed: %v", err)
+	}
+	if !strings.Contains(plan2.Explanation, "init=1 sess=2 closed=0") {
+		t.Errorf("plan2 explanation = %q, want closed=0 when capability not advertised", plan2.Explanation)
 	}
 }
 
@@ -410,6 +464,53 @@ func TestACPPool_CancelDiscardsWedgedWorker(t *testing.T) {
 	}
 	if got := pool.ActiveWorkers(); got != 0 {
 		t.Fatalf("ActiveWorkers() after cancelled prompt = %d, want 0 (wedged worker discarded)", got)
+	}
+}
+
+func TestACPPool_CloseInterruptsInFlightPromptImmediately(t *testing.T) {
+	fakeBin := buildFakeBinary(t, "fake-acp-close", fakeACPAgentSrc)
+	marker := filepath.Join(t.TempDir(), "in-prompt")
+	t.Setenv("VIBE_FAKE_HANG_MARKER", marker)
+
+	pool := NewACPPool(5 * time.Second)
+	planner := &ACPPlanner{
+		Agent:      "gemini",
+		BinaryPath: fakeBin,
+		Timeout:    15 * time.Second,
+		Pool:       pool,
+	}
+
+	planErrCh := make(chan error, 1)
+	go func() {
+		_, err := planner.Plan(context.Background(), PlanRequest{Prompt: "TRIGGER_HANG", PlayerIdle: true})
+		planErrCh <- err
+	}()
+
+	// Wait until the fake agent is actively inside session/prompt.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("fake ACP agent did not enter session/prompt: %v", err)
+	}
+
+	closeStart := time.Now()
+	pool.Close()
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("pool.Close() blocked for %v while prompt was in flight (want < 2s)", elapsed)
+	}
+
+	select {
+	case err := <-planErrCh:
+		if err == nil {
+			t.Fatal("expected in-flight Plan to fail after pool.Close()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Plan did not return promptly after pool.Close()")
 	}
 }
 
@@ -450,11 +551,15 @@ func TestDetectPlanner_ACPSelectionAndLocalOnlyGuard(t *testing.T) {
 	lookup := func(agent string) (string, error) {
 		return "/fake/bin/" + agent, nil
 	}
+	noAppleFM := func(context.Context, bool) (string, error) {
+		return "", errAppleFMUnsupported
+	}
 
 	p := DetectPlanner(context.Background(), DetectOptions{
-		Backend:   "gemini-acp",
-		Model:     "gemini-2.5-flash",
-		ACPLookup: lookup,
+		Backend:      "gemini-acp",
+		Model:        "gemini-2.5-flash",
+		ACPLookup:    lookup,
+		AppleFMProbe: noAppleFM,
 	})
 	acp, ok := p.(*ACPPlanner)
 	if !ok {
@@ -464,11 +569,15 @@ func TestDetectPlanner_ACPSelectionAndLocalOnlyGuard(t *testing.T) {
 		t.Errorf("acp.Name() = %q, want gemini-acp:gemini-2.5-flash", acp.Name())
 	}
 
-	// vibe_privacy=local-only (DisableCLI=true) must block explicit ACP backends too.
+	// vibe_privacy=local-only (DisableCLI=true) must block explicit ACP backends
+	// directly without falling through to auto-detection.
 	blocked := DetectPlanner(context.Background(), DetectOptions{
 		Backend:    "gemini-acp",
 		DisableCLI: true,
 		ACPLookup:  lookup,
+		AppleFMProbe: func(context.Context, bool) (string, error) {
+			return "/fake/apple-fm", nil
+		},
 	})
 	if _, ok := blocked.(*KeywordAgent); !ok {
 		t.Fatalf("DetectPlanner(gemini-acp, DisableCLI=true) returned %T, want *KeywordAgent", blocked)
@@ -476,9 +585,10 @@ func TestDetectPlanner_ACPSelectionAndLocalOnlyGuard(t *testing.T) {
 
 	// UseACP=true upgrades supported CLI agents (gemini, opencode) to ACPPlanner with CLI fallback.
 	upgraded := DetectPlanner(context.Background(), DetectOptions{
-		Backend:   "opencode",
-		UseACP:    true,
-		CLILookup: lookup,
+		Backend:      "opencode",
+		UseACP:       true,
+		CLILookup:    lookup,
+		AppleFMProbe: noAppleFM,
 	})
 	upACP, ok := upgraded.(*ACPPlanner)
 	if !ok || !upACP.FallbackToCLI {

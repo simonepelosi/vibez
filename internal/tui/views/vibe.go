@@ -187,7 +187,7 @@ func BackendEmoji(backend string) string {
 		return "◈"
 	case "apple-fm", "applefm", "foundationmodels", "foundation-models":
 		return "⌘"
-	case "claude", "claude-acp", "claude-agent-acp":
+	case "claude":
 		return "✳"
 	case "gemini", "gemini-acp":
 		return "✦"

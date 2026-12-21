@@ -1945,7 +1945,7 @@ var allCommands = []cmdEntry{
 	{"save", "save <name>", "Save queue as a playlist in Apple Music"},
 	{"seek", "seek <seconds>", "Jump to a position in the current song"},
 	{"discover", "discover <n>|auto", "Queue n discovered songs now, or auto-discover indefinitely"},
-	{"vibe", "vibe [backend] [model]", "Select or inspect the Vibe AI backend (auto, apple-fm, ollama, lmstudio, llamacpp, omp, claude, gemini, gemini-acp, codex, codex-acp, copilot, opencode, opencode-acp, claude-agent-acp, llm, keyword)"},
+	{"vibe", "vibe [backend] [model]", "Select or inspect the Vibe AI backend (auto, apple-fm, ollama, lmstudio, llamacpp, omp, claude, gemini, gemini-acp, codex, codex-acp, copilot, opencode, opencode-acp, llm, keyword)"},
 	{"vol", "vol <0-100|+n|-n>", "Set, raise, or lower volume (e.g. vol 80, vol +10, vol -5)"},
 	{"quality", "quality <high|standard|256|64>", "Set Apple Music AAC bitrate"},
 	{"art", "art", "Toggle album-art view (cover + track info instead of the bar)"},
@@ -2294,7 +2294,7 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 			if m.vibePlanner != nil {
 				active = m.vibePlanner.Name()
 			}
-			m.errMsg = fmt.Sprintf("vibe backend: %s (use :vibe <auto|apple-fm|ollama|lmstudio|llamacpp|omp|gemini|gemini-acp|copilot|opencode|opencode-acp|claude|claude-agent-acp|codex|codex-acp|llm|keyword> [model])", active)
+			m.errMsg = fmt.Sprintf("vibe backend: %s (use :vibe <auto|apple-fm|ollama|lmstudio|llamacpp|omp|gemini|gemini-acp|copilot|opencode|opencode-acp|claude|codex|codex-acp|llm|keyword> [model])", active)
 			m.errExpiry = time.Now().Add(5 * time.Second)
 			return nil
 		}
@@ -2334,7 +2334,7 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 				return nil
 			}
 		default:
-			m.errMsg = fmt.Sprintf(":vibe unknown backend %q (valid: auto, apple-fm, ollama, lmstudio, llamacpp, omp, gemini, gemini-acp, copilot, opencode, opencode-acp, claude, claude-agent-acp, codex, codex-acp, llm, keyword)", backend)
+			m.errMsg = fmt.Sprintf(":vibe unknown backend %q (valid: auto, apple-fm, ollama, lmstudio, llamacpp, omp, gemini, gemini-acp, copilot, opencode, opencode-acp, claude, codex, codex-acp, llm, keyword)", backend)
 			m.errExpiry = time.Now().Add(4 * time.Second)
 			return nil
 		}

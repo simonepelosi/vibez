@@ -5544,11 +5544,14 @@ func TestVibeCommand_SelectsAppleFMAndACPBackendsAndHonorsPrivacy(t *testing.T) 
 		t.Fatalf("cfg = (%q, %q), want (\"gemini-acp\", \"gemini-2.5-flash\")", m.cfg.VibeBackend, m.cfg.VibeModel)
 	}
 
-	if cmd := m.executeCommand("vibe claude-acp"); cmd == nil {
-		t.Fatal("expected detectVibePlannerCmd after :vibe claude-acp")
+	if cmd := m.executeCommand("vibe codex-acp"); cmd == nil {
+		t.Fatal("expected detectVibePlannerCmd after :vibe codex-acp")
 	}
-	if m.cfg.VibeBackend != "claude-agent-acp" {
-		t.Fatalf("cfg.VibeBackend = %q, want claude-agent-acp", m.cfg.VibeBackend)
+	if m.cfg.VibeBackend != "codex-acp" {
+		t.Fatalf("cfg.VibeBackend = %q, want codex-acp", m.cfg.VibeBackend)
+	}
+	if cmd := m.executeCommand("vibe claude-agent-acp"); cmd != nil {
+		t.Fatal("expected unsupported :vibe claude-agent-acp to be rejected")
 	}
 
 	// Under vibe_privacy=local-only, ACP cloud CLIs are blocked while on-device apple-fm is allowed.

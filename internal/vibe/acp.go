@@ -25,30 +25,36 @@ const (
 	// between vibe prompts before being reaped automatically.
 	DefaultACPIdleTTL = 5 * time.Minute
 
-	maxACPLineBytes = 256 << 10 // 256 KiB cap per NDJSON message from an ACP agent
+	maxACPLineBytes       = 256 << 10 // 256 KiB cap per NDJSON message from an ACP agent
+	acpSessionCloseGrace  = 2 * time.Second
+	maxSessionsPerACPProc = 32
 )
 
+// codexACPSandboxConfigTOML locks down codex-acp inside its isolated CODEX_HOME
+// to match the one-shot CLI sandbox (--sandbox read-only, empty mcp_servers,
+// and untrusted approval policy so no tool runs without requesting permission).
+const codexACPSandboxConfigTOML = "sandbox_mode = \"read-only\"\napproval_policy = \"untrusted\"\n\n[mcp_servers]\n"
+
 // SupportedACPBackends lists the explicit ACP backend identifiers accepted by
-// :vibe <backend> and "vibe_backend" in config.json.
+// :vibe <backend> and "vibe_backend" in config.json. Only adapters that can be
+// locked down to the same tool/MCP/settings isolation bar as CLIPlanner are
+// exposed here.
 var SupportedACPBackends = []string{
 	"gemini-acp",
 	"opencode-acp",
-	"claude-agent-acp",
 	"codex-acp",
 }
 
 // NormalizeACPBackend maps an explicit ACP backend name or alias to the
 // underlying executable/agent identifier (e.g. "gemini-acp" -> "gemini",
-// "opencode-acp" -> "opencode", "claude-acp" -> "claude-agent-acp",
-// "codex-acp" -> "codex-acp"). Returns "" if name is not an explicit ACP backend.
+// "opencode-acp" -> "opencode", "codex-acp" -> "codex-acp"). Returns "" if
+// name is not a supported explicit ACP backend.
 func NormalizeACPBackend(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "gemini-acp":
 		return "gemini"
 	case "opencode-acp":
 		return "opencode"
-	case "claude-acp", "claude-agent-acp":
-		return "claude-agent-acp"
 	case "codex-acp":
 		return "codex-acp"
 	default:
@@ -59,7 +65,7 @@ func NormalizeACPBackend(name string) string {
 // SupportsACP reports whether the canonical CLI agent supports warm ACP mode.
 func SupportsACP(agent string) bool {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "gemini", "opencode", "claude-agent-acp", "codex-acp":
+	case "gemini", "opencode", "codex-acp":
 		return true
 	default:
 		return false
@@ -136,11 +142,8 @@ func prepareACPInvocation(agent, tmpDir, model string) (args []string, extraEnv 
 			`OPENCODE_PERMISSION={"*":"deny"}`,
 		}, nil
 
-	case "claude-agent-acp":
-		return nil, []string{"CLAUDE_CODE_DISABLE_CLAUDE_MDS=1"}, nil
-
 	case "codex-acp":
-		codexHome, herr := prepareIsolatedCodexHome(tmpDir)
+		codexHome, herr := prepareIsolatedCodexHomeWithConfig(tmpDir, []byte(codexACPSandboxConfigTOML))
 		if herr != nil {
 			return nil, nil, herr
 		}
@@ -186,12 +189,14 @@ func (e *acpInitError) Unwrap() error { return e.err }
 // ── Warm ACP Process ────────────────────────────────────────────────────────
 
 type acpProc struct {
-	agent   string
-	tmpDir  string
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stderr  limitedBuffer
-	writeMu sync.Mutex
+	agent                string
+	tmpDir               string
+	cmd                  *exec.Cmd
+	stdin                io.WriteCloser
+	stderr               limitedBuffer
+	writeMu              sync.Mutex
+	supportsSessionClose bool
+	sessionsUsed         atomic.Int32
 
 	nextID atomic.Int64
 
@@ -529,7 +534,7 @@ func (p *acpProc) call(ctx context.Context, method string, params any) (json.Raw
 }
 
 func (p *acpProc) initialize(ctx context.Context) error {
-	_, err := p.call(ctx, "initialize", map[string]any{
+	res, err := p.call(ctx, "initialize", map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
 			"fs": map[string]bool{
@@ -543,7 +548,34 @@ func (p *acpProc) initialize(ctx context.Context) error {
 			"version": version.Version,
 		},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	var initResp struct {
+		AgentCapabilities struct {
+			SessionCapabilities struct {
+				Close json.RawMessage `json:"close"`
+			} `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	if json.Unmarshal(res, &initResp) == nil {
+		rawClose := bytes.TrimSpace(initResp.AgentCapabilities.SessionCapabilities.Close)
+		if len(rawClose) > 0 && string(rawClose) != "null" {
+			p.supportsSessionClose = true
+		}
+	}
+	return nil
+}
+
+func (p *acpProc) closeSessionBestEffort(sid string) {
+	if !p.supportsSessionClose || sid == "" || !p.alive() {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), acpSessionCloseGrace)
+	defer cancel()
+	_, _ = p.call(closeCtx, "session/close", map[string]string{
+		"sessionId": sid,
+	})
 }
 
 func (p *acpProc) prompt(ctx context.Context, model, sysPrompt, userMsg string) (string, TokenUsage, error) {
@@ -561,10 +593,12 @@ func (p *acpProc) prompt(ctx context.Context, model, sysPrompt, userMsg string) 
 		return "", TokenUsage{}, fmt.Errorf("session/new: missing sessionId")
 	}
 	sid := sessionResp.SessionID
+	p.sessionsUsed.Add(1)
 
 	if model != "" {
 		cleanModel, verr := ValidateCLIModelName(model)
 		if verr != nil {
+			p.closeSessionBestEffort(sid)
 			return "", TokenUsage{}, verr
 		}
 		if cleanModel != "" {
@@ -609,6 +643,9 @@ func (p *acpProc) prompt(ctx context.Context, model, sysPrompt, userMsg string) 
 		return "", TokenUsage{}, fmt.Errorf("session/prompt: %w", err)
 	}
 
+	// Release session-side memory on warm agents that advertise sessionCapabilities.close.
+	p.closeSessionBestEffort(sid)
+
 	text := strings.TrimSpace(textBuf.String())
 	if text == "" {
 		var fallback struct {
@@ -640,7 +677,12 @@ type acpWorkerKey struct {
 }
 
 type acpSlot struct {
-	runMu     sync.Mutex
+	// runMu serializes prompts on this worker slot; Close() never acquires
+	// runMu so shutting down during a slow/hung prompt returns immediately.
+	runMu sync.Mutex
+
+	// procMu protects proc, idleTimer, and idleGen and is never held across I/O.
+	procMu    sync.Mutex
 	proc      *acpProc
 	idleTimer *time.Timer
 	idleGen   uint64
@@ -651,9 +693,10 @@ type acpSlot struct {
 type ACPPool struct {
 	IdleTTL time.Duration
 
-	mu     sync.Mutex
-	closed bool
-	slots  map[acpWorkerKey]*acpSlot
+	mu      sync.Mutex
+	closed  bool
+	closeCh chan struct{}
+	slots   map[acpWorkerKey]*acpSlot
 }
 
 // NewACPPool returns a new warm ACP session pool with the given idle TTL
@@ -664,6 +707,7 @@ func NewACPPool(idleTTL time.Duration) *ACPPool {
 	}
 	return &ACPPool{
 		IdleTTL: idleTTL,
+		closeCh: make(chan struct{}),
 		slots:   make(map[acpWorkerKey]*acpSlot),
 	}
 }
@@ -675,21 +719,35 @@ func (pool *ACPPool) idleTTL() time.Duration {
 	return DefaultACPIdleTTL
 }
 
-func (pool *ACPPool) getOrCreateSlot(key acpWorkerKey) (*acpSlot, error) {
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	if pool.closed {
-		return nil, errors.New("acp pool closed")
+func (pool *ACPPool) ensureInitLocked() {
+	if pool.closeCh == nil {
+		pool.closeCh = make(chan struct{})
 	}
 	if pool.slots == nil {
 		pool.slots = make(map[acpWorkerKey]*acpSlot)
 	}
+}
+
+func (pool *ACPPool) isClosed() bool {
+	pool.mu.Lock()
+	closed := pool.closed
+	pool.mu.Unlock()
+	return closed
+}
+
+func (pool *ACPPool) getOrCreateSlot(key acpWorkerKey) (*acpSlot, <-chan struct{}, error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if pool.closed {
+		return nil, nil, errors.New("acp pool closed")
+	}
+	pool.ensureInitLocked()
 	slot, ok := pool.slots[key]
 	if !ok {
 		slot = &acpSlot{}
 		pool.slots[key] = slot
 	}
-	return slot, nil
+	return slot, pool.closeCh, nil
 }
 
 // ActiveWorkers returns the number of currently live warm ACP subprocesses.
@@ -703,22 +761,30 @@ func (pool *ACPPool) ActiveWorkers() int {
 
 	n := 0
 	for _, s := range slots {
-		s.runMu.Lock()
-		if s.proc != nil && s.proc.alive() {
+		s.procMu.Lock()
+		proc := s.proc
+		s.procMu.Unlock()
+		if proc != nil && proc.alive() {
 			n++
 		}
-		s.runMu.Unlock()
 	}
 	return n
 }
 
-// Close terminates all warm ACP subprocesses and cleans up their temporary dirs.
+// Close immediately terminates all warm ACP subprocesses (including any with
+// an in-flight prompt) and cleans up their temporary dirs without waiting on
+// pending prompts.
 func (pool *ACPPool) Close() {
 	if pool == nil {
 		return
 	}
 	pool.mu.Lock()
-	pool.closed = true
+	if !pool.closed {
+		pool.closed = true
+		if pool.closeCh != nil {
+			close(pool.closeCh)
+		}
+	}
 	slots := make([]*acpSlot, 0, len(pool.slots))
 	for k, s := range pool.slots {
 		slots = append(slots, s)
@@ -727,17 +793,19 @@ func (pool *ACPPool) Close() {
 	pool.mu.Unlock()
 
 	for _, s := range slots {
-		s.runMu.Lock()
+		s.procMu.Lock()
 		if s.idleTimer != nil {
 			s.idleTimer.Stop()
 			s.idleTimer = nil
 		}
 		s.idleGen++
-		if s.proc != nil {
-			s.proc.Close()
-			s.proc = nil
+		proc := s.proc
+		s.proc = nil
+		s.procMu.Unlock()
+
+		if proc != nil {
+			proc.Close()
 		}
-		s.runMu.Unlock()
 	}
 }
 
@@ -746,72 +814,116 @@ func (pool *ACPPool) armIdleReapLocked(slot *acpSlot) {
 	gen := slot.idleGen
 	ttl := pool.idleTTL()
 	slot.idleTimer = time.AfterFunc(ttl, func() {
-		slot.runMu.Lock()
-		defer slot.runMu.Unlock()
+		slot.procMu.Lock()
 		if slot.idleGen != gen {
+			slot.procMu.Unlock()
 			return
 		}
-		if slot.proc != nil {
-			slot.proc.Close()
-			slot.proc = nil
-		}
+		proc := slot.proc
+		slot.proc = nil
 		slot.idleTimer = nil
+		slot.procMu.Unlock()
+		if proc != nil {
+			proc.Close()
+		}
 	})
 }
 
 func (pool *ACPPool) runPrompt(ctx context.Context, agent, bin, model, sysPrompt, userMsg string) (string, TokenUsage, error) {
 	key := acpWorkerKey{agent: agent, bin: bin, model: model}
-	slot, err := pool.getOrCreateSlot(key)
+	slot, closeCh, err := pool.getOrCreateSlot(key)
 	if err != nil {
 		return "", TokenUsage{}, err
 	}
 
+	// Cancel in-flight startup or prompt immediately if pool.Close() is called.
+	effCtx, effCancel := context.WithCancel(ctx)
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-closeCh:
+			effCancel()
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		effCancel()
+	}()
+
 	slot.runMu.Lock()
 	defer slot.runMu.Unlock()
 
+	if pool.isClosed() {
+		return "", TokenUsage{}, errors.New("acp pool closed")
+	}
+
+	slot.procMu.Lock()
 	if slot.idleTimer != nil {
 		slot.idleTimer.Stop()
 		slot.idleTimer = nil
 	}
 	slot.idleGen++
-
-	pool.mu.Lock()
-	closed := pool.closed
-	pool.mu.Unlock()
-	if closed {
-		return "", TokenUsage{}, errors.New("acp pool closed")
+	proc := slot.proc
+	if proc != nil && !proc.alive() {
+		slot.proc = nil
+		slot.procMu.Unlock()
+		proc.Close()
+		proc = nil
+	} else {
+		slot.procMu.Unlock()
 	}
 
-	if slot.proc == nil || !slot.proc.alive() {
-		if slot.proc != nil {
-			slot.proc.Close()
-			slot.proc = nil
-		}
-		proc, startErr := startACPProc(ctx, agent, bin, model)
+	if proc == nil {
+		started, startErr := startACPProc(effCtx, agent, bin, model)
 		if startErr != nil {
+			if pool.isClosed() {
+				return "", TokenUsage{}, errors.New("acp pool closed")
+			}
 			return "", TokenUsage{}, startErr
 		}
-		slot.proc = proc
+		slot.procMu.Lock()
+		if pool.isClosed() {
+			slot.procMu.Unlock()
+			started.Close()
+			return "", TokenUsage{}, errors.New("acp pool closed")
+		}
+		slot.proc = started
+		slot.procMu.Unlock()
+		proc = started
 	}
 
-	text, usage, err := slot.proc.prompt(ctx, model, sysPrompt, userMsg)
+	text, usage, err := proc.prompt(effCtx, model, sysPrompt, userMsg)
 	if err != nil {
-		// Discard the worker on cancellation or transport error so a wedged
-		// process is never reused on the next vibe request.
-		slot.proc.Close()
-		slot.proc = nil
+		// Discard the worker on cancellation, pool shutdown, or transport error
+		// so a wedged process is never reused on the next vibe request.
+		slot.procMu.Lock()
+		if slot.proc == proc {
+			slot.proc = nil
+		}
+		slot.procMu.Unlock()
+		proc.Close()
+		if pool.isClosed() {
+			return "", TokenUsage{}, errors.New("acp session closed")
+		}
 		return "", TokenUsage{}, err
 	}
 
-	pool.mu.Lock()
-	stillOpen := !pool.closed
-	pool.mu.Unlock()
-	if stillOpen && slot.proc.alive() {
+	// Recycle workers that do not support session/close once they hit the
+	// session cap so server-side session state cannot grow without bound.
+	needRecycle := !proc.supportsSessionClose && proc.sessionsUsed.Load() >= maxSessionsPerACPProc
+
+	slot.procMu.Lock()
+	if !pool.isClosed() && proc.alive() && !needRecycle && slot.proc == proc {
 		pool.armIdleReapLocked(slot)
-	} else if slot.proc != nil {
-		slot.proc.Close()
+		slot.procMu.Unlock()
+		return text, usage, nil
+	}
+	if slot.proc == proc {
 		slot.proc = nil
 	}
+	slot.procMu.Unlock()
+	proc.Close()
 	return text, usage, nil
 }
 
@@ -827,10 +939,10 @@ func CloseDefaultACPPool() {
 // ── ACPPlanner ──────────────────────────────────────────────────────────────
 
 // ACPPlanner executes vibe planning over a warm, idle-reaped ACP stdio
-// JSON-RPC 2.0 session (e.g. `gemini --acp`, `opencode acp`, `claude-agent-acp`,
-// `codex-acp`), eliminating Node/TypeScript cold-start latency on repeat prompts.
+// JSON-RPC 2.0 session (e.g. `gemini --acp`, `opencode acp`, `codex-acp`),
+// eliminating cold-start latency on repeat prompts.
 type ACPPlanner struct {
-	Agent         string        // canonical agent ("gemini", "opencode", "claude-agent-acp", "codex-acp")
+	Agent         string        // canonical agent ("gemini", "opencode", "codex-acp")
 	BinaryPath    string        // resolved executable path (optional; resolved lazily if empty)
 	Model         string        // optional model override
 	Timeout       time.Duration // per-call timeout (defaults to DefaultPlanTimeout)

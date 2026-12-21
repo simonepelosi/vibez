@@ -592,12 +592,16 @@ func isScrubbedCLIEnvVar(upper string) bool {
 // copying only auth.json (if a non-symlink regular file <= 1 MiB exists) so
 // OAuth credentials keep working.
 func prepareIsolatedCodexHome(tmpDir string) (string, error) {
+	return prepareIsolatedCodexHomeWithConfig(tmpDir, nil)
+}
+
+func prepareIsolatedCodexHomeWithConfig(tmpDir string, configTOML []byte) (string, error) {
 	isolated := filepath.Join(tmpDir, "codex-home")
 	if err := os.MkdirAll(isolated, 0o700); err != nil {
 		return "", fmt.Errorf("create isolated codex home: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(isolated, "config.toml"), nil, 0o600); err != nil {
-		return "", fmt.Errorf("write empty codex config: %w", err)
+	if err := os.WriteFile(filepath.Join(isolated, "config.toml"), configTOML, 0o600); err != nil {
+		return "", fmt.Errorf("write isolated codex config: %w", err)
 	}
 
 	var candidates []string

@@ -260,6 +260,9 @@ func TestDetectPlanner_AutoSkipsCLIAndExplicitOptInSelectsCLI(t *testing.T) {
 		Backend:       "auto",
 		OllamaBaseURL: "http://127.0.0.1:1",
 		LMStudioURL:   "http://127.0.0.1:1",
+		AppleFMProbe: func(context.Context, bool) (string, error) {
+			return "", errAppleFMUnsupported
+		},
 		CLILookup: func(agent string) (string, error) {
 			return "/usr/local/bin/" + agent, nil
 		},
@@ -531,10 +534,14 @@ func TestCLIPlanner_Plan_WindowsBatchShimAndDisableCLI(t *testing.T) {
 	fakeLookup := func(agent string) (string, error) {
 		return filepath.Join("/usr/bin", agent), nil
 	}
+	noAppleFM := func(context.Context, bool) (string, error) {
+		return "", errAppleFMUnsupported
+	}
 	got := DetectPlanner(context.Background(), DetectOptions{
-		Backend:    "claude",
-		DisableCLI: true,
-		CLILookup:  fakeLookup,
+		Backend:      "claude",
+		DisableCLI:   true,
+		AppleFMProbe: noAppleFM,
+		CLILookup:    fakeLookup,
 	})
 	if got.Name() != "keyword" {
 		t.Errorf("DetectPlanner with DisableCLI=true got %q, want keyword", got.Name())
@@ -543,6 +550,7 @@ func TestCLIPlanner_Plan_WindowsBatchShimAndDisableCLI(t *testing.T) {
 		OllamaBaseURL: "http://127.0.0.1:1",
 		LMStudioURL:   "http://127.0.0.1:1",
 		DisableCLI:    true,
+		AppleFMProbe:  noAppleFM,
 		CLILookup:     fakeLookup,
 	})
 	if slices.Contains(avail, "claude") {
