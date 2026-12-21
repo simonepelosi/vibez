@@ -64,6 +64,9 @@ type Config struct {
 	// ReducedMotion disables continuous 10 Hz glow animations during steady
 	// playback to reduce TUI wakeups and CPU usage on battery-powered devices.
 	ReducedMotion bool `json:"reduced_motion,omitempty"`
+	// DesktopNotifications enables standalone OS toast notifications on track
+	// transitions (opt-in, independent of MPRIS/SMTC media widgets).
+	DesktopNotifications bool `json:"desktop_notifications,omitempty"`
 	// MusicDir is the local directory to scan for audio files
 	// Supports MP3, FLAC, M4A. Scanned recursively.
 	MusicDir string `json:"music_dir,omitempty"`
@@ -186,6 +189,17 @@ func (c *Config) SetReducedMotion(on bool) {
 	c.stateMu.Lock()
 	c.ReducedMotion = on
 	c.stateMu.Unlock()
+}
+
+// DesktopNotificationsEnabled reports whether standalone desktop track-change
+// notifications are enabled in config.
+func (c *Config) DesktopNotificationsEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.DesktopNotifications
 }
 
 // GetEQBands returns a detached copy of the saved equalizer bands safely.
@@ -439,34 +453,35 @@ func (c *Config) forPersistence() *Config {
 		historyCopy = &b
 	}
 	out := &Config{
-		AppleDeveloperToken: c.AppleDeveloperToken,
-		AppleUserToken:      c.AppleUserToken,
-		AppleKeyID:          c.AppleKeyID,
-		AppleTeamID:         c.AppleTeamID,
-		StoreFront:          c.StoreFront,
-		AuthPort:            c.AuthPort,
-		Provider:            c.Provider,
-		Theme:               c.Theme,
-		AudioQuality:        c.AudioQuality,
-		Volume:              volCopy,
-		LastfmAPIKey:        c.LastfmAPIKey,
-		LastfmAPISecret:     c.LastfmAPISecret,
-		LastfmSessionKey:    c.LastfmSessionKey,
-		EQBands:             slices.Clone(c.EQBands),
-		WSL:                 c.WSL,
-		AlbumArt:            c.AlbumArt,
-		MusicDir:            c.MusicDir,
-		HybridPlayback:      c.HybridPlayback,
-		DiscordRPC:          discordCopy,
-		DiscordClientID:     c.DiscordClientID,
-		ListeningHistory:    historyCopy,
-		MCPIPC:              c.MCPIPC,
-		VibeBackend:         c.VibeBackend,
-		VibeACP:             c.VibeACP,
-		VibePrivacy:         c.VibePrivacy,
-		VibeModel:           c.VibeModel,
-		VibeEndpoint:        c.VibeEndpoint,
-		VibeTimeout:         c.VibeTimeout,
+		AppleDeveloperToken:  c.AppleDeveloperToken,
+		AppleUserToken:       c.AppleUserToken,
+		AppleKeyID:           c.AppleKeyID,
+		AppleTeamID:          c.AppleTeamID,
+		StoreFront:           c.StoreFront,
+		AuthPort:             c.AuthPort,
+		Provider:             c.Provider,
+		Theme:                c.Theme,
+		AudioQuality:         c.AudioQuality,
+		Volume:               volCopy,
+		LastfmAPIKey:         c.LastfmAPIKey,
+		LastfmAPISecret:      c.LastfmAPISecret,
+		LastfmSessionKey:     c.LastfmSessionKey,
+		EQBands:              slices.Clone(c.EQBands),
+		WSL:                  c.WSL,
+		AlbumArt:             c.AlbumArt,
+		DesktopNotifications: c.DesktopNotifications,
+		MusicDir:             c.MusicDir,
+		HybridPlayback:       c.HybridPlayback,
+		DiscordRPC:           discordCopy,
+		DiscordClientID:      c.DiscordClientID,
+		ListeningHistory:     historyCopy,
+		MCPIPC:               c.MCPIPC,
+		VibeBackend:          c.VibeBackend,
+		VibeACP:              c.VibeACP,
+		VibePrivacy:          c.VibePrivacy,
+		VibeModel:            c.VibeModel,
+		VibeEndpoint:         c.VibeEndpoint,
+		VibeTimeout:          c.VibeTimeout,
 	}
 	if c.runtimeAppleDevToken != "" && c.AppleDeveloperToken == c.runtimeAppleDevToken {
 		out.AppleDeveloperToken = c.diskAppleDevToken
