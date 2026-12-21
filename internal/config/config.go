@@ -78,9 +78,12 @@ type Config struct {
 	// Played and shape recommendations (defaults to true; #298).
 	ListeningHistory *bool `json:"listening_history,omitempty"`
 	// VibeBackend selects the Vibe Mode planner backend ("auto", "ollama",
-	// "lmstudio", "llamacpp", "openai", or "keyword"). Defaults to "auto"
-	// (prefers local on-device HTTP runtimes and falls back to KeywordAgent).
+	// "lmstudio", "llamacpp", "apple-fm", "openai", CLI/ACP agents, or "keyword").
+	// Defaults to "auto" (prefers local on-device runtimes and falls back to KeywordAgent).
 	VibeBackend string `json:"vibe_backend,omitempty"`
+	// VibeACP enables warm idle-reaped ACP (Agent Client Protocol) sessions
+	// when VibeBackend selects an ACP-capable CLI agent ("gemini", "opencode").
+	VibeACP bool `json:"vibe_acp,omitempty"`
 	// VibePrivacy controls whether "auto" stays strictly on-device
 	// ("local-only", default) or may use external/cloud backends ("auto").
 	VibePrivacy string `json:"vibe_privacy,omitempty"`
@@ -221,6 +224,17 @@ func (c *Config) SetVibeConfig(backend, model string) {
 	c.VibeBackend = backend
 	c.VibeModel = model
 	c.stateMu.Unlock()
+}
+
+// VibeACPEnabled reports whether warm ACP sessions are enabled for compatible
+// Vibe CLI backends.
+func (c *Config) VibeACPEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.VibeACP
 }
 
 // GetVibeEndpoint returns the configured Vibe endpoint safely.
@@ -434,6 +448,7 @@ func (c *Config) forPersistence() *Config {
 		DiscordClientID:     c.DiscordClientID,
 		ListeningHistory:    historyCopy,
 		VibeBackend:         c.VibeBackend,
+		VibeACP:             c.VibeACP,
 		VibePrivacy:         c.VibePrivacy,
 		VibeModel:           c.VibeModel,
 		VibeEndpoint:        c.VibeEndpoint,

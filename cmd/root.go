@@ -20,6 +20,7 @@ import (
 	localProvider "github.com/simone-vibes/vibez/internal/provider/local"
 	"github.com/simone-vibes/vibez/internal/tui"
 	"github.com/simone-vibes/vibez/internal/tui/styles"
+	"github.com/simone-vibes/vibez/internal/vibe"
 	"github.com/spf13/cobra"
 )
 
@@ -60,6 +61,8 @@ func init() {
 }
 
 func runTUI(_ *cobra.Command, _ []string) error {
+	defer vibe.CloseDefaultACPPool()
+
 	cfgPath, err := config.ConfigPath(cfgFile)
 	if err != nil {
 		return fmt.Errorf("resolving config path: %w", err)

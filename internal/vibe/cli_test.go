@@ -475,18 +475,14 @@ func TestCLIPlanner_Plan_LargeConcurrentOutputDoesNotDeadlockAndCapsMemory(t *te
 	binDir := t.TempDir()
 	fakeBin := filepath.Join(binDir, "fake-codex")
 	script := `#!/bin/sh
-line="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-i=0
-while [ "$i" -lt 2048 ]; do
-  printf '%s\n' "$line" >&2
-  i=$((i + 1))
-done
+# Build a >128 KiB payload via string doubling (11 steps, <5ms even on slow macOS /bin/sh).
+c="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+"
+c="$c$c"; c="$c$c"; c="$c$c"; c="$c$c"; c="$c$c"; c="$c$c"
+c="$c$c"; c="$c$c"; c="$c$c"; c="$c$c"; c="$c$c"
+printf '%s' "$c" >&2
 printf '{"seed_tracks":[],"search_queries":["ambient techno"],"explanation":"ok"}\n'
-i=0
-while [ "$i" -lt 2048 ]; do
-  printf '%s\n' "$line"
-  i=$((i + 1))
-done
+printf '%s' "$c"
 `
 	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil { //nolint:gosec // G306: executable test stub
 		t.Fatalf("write fake script: %v", err)

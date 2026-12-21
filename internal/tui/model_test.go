@@ -5530,6 +5530,40 @@ func TestVibeCommand_SelectsOMPAndKeywordBackends(t *testing.T) {
 	}
 }
 
+func TestVibeCommand_SelectsAppleFMAndACPBackendsAndHonorsPrivacy(t *testing.T) {
+	m := newModel(nil)
+	m.cfg.VibeACP = true
+	if opts, _ := m.vibeDetectOptions(); !opts.UseACP {
+		t.Fatal("expected vibeDetectOptions().UseACP = true when cfg.VibeACP is set")
+	}
+
+	if cmd := m.executeCommand("vibe gemini-acp gemini-2.5-flash"); cmd == nil {
+		t.Fatal("expected detectVibePlannerCmd after :vibe gemini-acp gemini-2.5-flash")
+	}
+	if m.cfg.VibeBackend != "gemini-acp" || m.cfg.VibeModel != "gemini-2.5-flash" {
+		t.Fatalf("cfg = (%q, %q), want (\"gemini-acp\", \"gemini-2.5-flash\")", m.cfg.VibeBackend, m.cfg.VibeModel)
+	}
+
+	if cmd := m.executeCommand("vibe claude-acp"); cmd == nil {
+		t.Fatal("expected detectVibePlannerCmd after :vibe claude-acp")
+	}
+	if m.cfg.VibeBackend != "claude-agent-acp" {
+		t.Fatalf("cfg.VibeBackend = %q, want claude-agent-acp", m.cfg.VibeBackend)
+	}
+
+	// Under vibe_privacy=local-only, ACP cloud CLIs are blocked while on-device apple-fm is allowed.
+	m.cfg.VibePrivacy = "local-only"
+	if cmd := m.executeCommand("vibe gemini-acp"); cmd != nil {
+		t.Fatal("expected :vibe gemini-acp to be blocked under vibe_privacy=local-only")
+	}
+	if cmd := m.executeCommand("vibe foundationmodels"); cmd == nil {
+		t.Fatal("expected :vibe foundationmodels (apple-fm) to be allowed under vibe_privacy=local-only")
+	}
+	if m.cfg.VibeBackend != "apple-fm" {
+		t.Fatalf("cfg.VibeBackend = %q, want apple-fm", m.cfg.VibeBackend)
+	}
+}
+
 func TestVibeCommand_RejectsInvalidModelFlags(t *testing.T) {
 	m := newModel(nil)
 	origBackend := m.cfg.VibeBackend

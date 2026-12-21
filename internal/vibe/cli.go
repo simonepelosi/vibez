@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,12 +19,15 @@ const maxCLIOutputBytes = 64 << 10 // 64 KiB cap on CLI stdout/stderr
 
 // limitedBuffer buffers up to max bytes and silently discards excess writes
 // so concurrent child stdout/stderr draining cannot deadlock or exhaust memory.
+// It is safe for concurrent writes and reads.
 type limitedBuffer struct {
+	mu  sync.Mutex
 	max int
 	buf bytes.Buffer
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
 	if b.max > 0 {
 		if rem := b.max - b.buf.Len(); rem > 0 {
 			if len(p) > rem {
@@ -33,11 +37,15 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 			}
 		}
 	}
+	b.mu.Unlock()
 	return len(p), nil
 }
 
 func (b *limitedBuffer) String() string {
-	return b.buf.String()
+	b.mu.Lock()
+	s := b.buf.String()
+	b.mu.Unlock()
+	return s
 }
 
 // ValidateCLIModelName rejects leading '-' flags, control characters, and
@@ -246,6 +254,7 @@ func (p *CLIPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, erro
 	}
 
 	cmd := exec.CommandContext(runCtx, bin, args...) //nolint:gosec // G204: bin is resolved via LookPathCLI from an allowlisted agent name
+	configureSubprocessCancel(cmd)
 	cmd.Dir = tmpDir
 	cmd.Env = scrubbedCLIEnv(extraEnv...)
 	if stdinData != "" {
@@ -260,16 +269,16 @@ func (p *CLIPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, erro
 
 	waitErr := cmd.Run()
 
-	errBytes := stderrBuf.buf.Bytes()
+	errStr := stderrBuf.String()
 	rawOut := strings.TrimSpace(stdoutBuf.String())
 	if rawOut == "" && waitErr != nil {
-		return nil, fmt.Errorf("%s failed: %w (%s)", agent, waitErr, sanitizeVibeText(string(errBytes)))
+		return nil, fmt.Errorf("%s failed: %w (%s)", agent, waitErr, sanitizeVibeText(errStr))
 	}
 
 	extracted := extractJSONObject(rawOut)
 	if extracted == "" {
-		// Some CLIs emit output on stderr in non-TTY mode; check errBytes only if stdout had no JSON.
-		extracted = extractJSONObject(string(errBytes))
+		// Some CLIs emit output on stderr in non-TTY mode; check errStr only if stdout had no JSON.
+		extracted = extractJSONObject(errStr)
 	}
 
 	var plan VibePlan
@@ -280,7 +289,7 @@ func (p *CLIPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, erro
 		return nil, fmt.Errorf("%s decode plan: %w", agent, err)
 	}
 	plan.Backend = p.Name()
-	if usage, ok := parseCLITokenUsage(rawOut, string(errBytes)); ok {
+	if usage, ok := parseCLITokenUsage(rawOut, errStr); ok {
 		plan.Usage = usage
 	} else {
 		plan.Usage = EstimateTokenUsage(systemPrompt+"\n\n"+userMsg, extracted)
