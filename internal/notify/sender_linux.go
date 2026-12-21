@@ -5,27 +5,38 @@ package notify
 import (
 	"context"
 	"html"
+	"slices"
 	"sync"
 
 	"github.com/godbus/dbus/v5"
 )
 
 const (
-	freedesktopNotifyDest   = "org.freedesktop.Notifications"
-	freedesktopNotifyPath   = "/org/freedesktop/Notifications"
-	freedesktopNotifyMethod = "org.freedesktop.Notifications.Notify"
-	desktopEntryName        = "io.github.simonepelosi.vibez"
-	defaultExpireTimeoutMs  = int32(4000)
+	freedesktopNotifyDest         = "org.freedesktop.Notifications"
+	freedesktopNotifyPath         = "/org/freedesktop/Notifications"
+	freedesktopNotifyMethod       = "org.freedesktop.Notifications.Notify"
+	freedesktopCapabilitiesMethod = "org.freedesktop.Notifications.GetCapabilities"
+	desktopEntryName              = "io.github.simonepelosi.vibez"
+	defaultExpireTimeoutMs        = int32(4000)
 )
 
 type linuxSender struct {
-	mu         sync.Mutex
-	conn       *dbus.Conn
-	replacesID uint32
+	mu          sync.Mutex
+	conn        *dbus.Conn
+	replacesID  uint32
+	capsChecked bool
+	bodyMarkup  bool
 }
 
 func newPlatformSender() Sender {
 	return &linuxSender{}
+}
+
+func formatFreedesktopBody(body string, supportsMarkup bool) string {
+	if supportsMarkup {
+		return html.EscapeString(body)
+	}
+	return body
 }
 
 func (s *linuxSender) ensureConnLocked() (*dbus.Conn, error) {
@@ -37,7 +48,23 @@ func (s *linuxSender) ensureConnLocked() (*dbus.Conn, error) {
 		return nil, err
 	}
 	s.conn = conn
+	s.capsChecked = false
+	s.bodyMarkup = false
 	return conn, nil
+}
+
+func (s *linuxSender) supportsBodyMarkupLocked(ctx context.Context, obj dbus.BusObject) bool {
+	if s.capsChecked {
+		return s.bodyMarkup
+	}
+	s.capsChecked = true
+	var caps []string
+	if call := obj.CallWithContext(ctx, freedesktopCapabilitiesMethod, 0); call.Err == nil {
+		if err := call.Store(&caps); err == nil {
+			s.bodyMarkup = slices.Contains(caps, "body-markup")
+		}
+	}
+	return s.bodyMarkup
 }
 
 func (s *linuxSender) Send(ctx context.Context, n Notification) error {
@@ -53,15 +80,17 @@ func (s *linuxSender) Send(ctx context.Context, n Notification) error {
 	if icon == "" {
 		icon = "audio-x-generic"
 	}
-	// freedesktop.org notification servers interpret subset HTML markup in body.
-	escapedBody := html.EscapeString(n.Body)
+	obj := conn.Object(freedesktopNotifyDest, freedesktopNotifyPath)
+	// Per the Desktop Notifications spec, only escape HTML entities when the
+	// server advertises the "body-markup" capability; otherwise plain text
+	// daemons would display literal "&amp;" entities.
+	body := formatFreedesktopBody(n.Body, s.supportsBodyMarkupLocked(ctx, obj))
 	hints := map[string]dbus.Variant{
 		"category":      dbus.MakeVariant("x-gnome.music"),
 		"desktop-entry": dbus.MakeVariant(desktopEntryName),
 		"transient":     dbus.MakeVariant(true),
 	}
 
-	obj := conn.Object(freedesktopNotifyDest, freedesktopNotifyPath)
 	call := obj.CallWithContext(
 		ctx,
 		freedesktopNotifyMethod,
@@ -70,7 +99,7 @@ func (s *linuxSender) Send(ctx context.Context, n Notification) error {
 		s.replacesID,
 		icon,
 		n.Title,
-		escapedBody,
+		body,
 		[]string{},
 		hints,
 		defaultExpireTimeoutMs,
@@ -80,6 +109,8 @@ func (s *linuxSender) Send(ctx context.Context, n Notification) error {
 		_ = conn.Close()
 		s.conn = nil
 		s.replacesID = 0
+		s.capsChecked = false
+		s.bodyMarkup = false
 		return call.Err
 	}
 	var id uint32
@@ -93,6 +124,8 @@ func (s *linuxSender) Close() error {
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
+	s.capsChecked = false
+	s.bodyMarkup = false
 	s.mu.Unlock()
 	if conn != nil {
 		return conn.Close()
