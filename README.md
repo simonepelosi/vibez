@@ -89,6 +89,7 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 - **Linux MPRIS D-Bus** — media keys, desktop player widgets, and automatic desktop entry/icon installation
 - **Windows SMTC** — native System Media Transport Controls for hardware media keys, volume flyout, and desktop widgets such as YASB
 - **Discord Rich Presence** — displays the playing track, artist, album, cover art, and timestamps (disable with `--no-discord` or `"discord_rpc": false`)
+- **Standalone desktop notifications** — opt-in OS toast notifications on track transitions via `--notifications` or `"desktop_notifications": true` (`org.freedesktop.Notifications` on Linux, native macOS notifications, Windows Toast)
 - **Apple Music listening history** — plays are reported to Apple Music so they appear in Recently Played, Replay and your recommendations (turn off with `"listening_history": false`)
 - **Last.fm scrobbling** — connect once with `vibez auth lastfm login`
 - **MCP Server (`vibez mcp`)** — opt-in authenticated local control socket (`--mcp-ipc` / `"mcp_ipc": true`) + stdio Model Context Protocol server so external AI agents (Claude Code, Gemini CLI, Codex, OpenCode, Zed) can inspect Now Playing, search, browse playlists, queue tracks, and control playback
@@ -433,6 +434,7 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `theme` | Palette name (`default`, `dracula`, `gruvbox`, `nord`, or `<name>` in `themes/`) | `"default"` |
 | `audio_quality` | Apple Music AAC tier: `"high"` (`"256"`) or `"standard"` (`"64"`) | `"high"` |
 | `album_art` | Start Now Playing in album-art mode (toggled by `:art`) | `false` |
+| `desktop_notifications` | Show standalone OS toast notifications on track changes (`--notifications` enables for the current launch only) | `false` |
 | `music_dir` | Root directory scanned recursively on startup by `--local` and `--hybrid` | `""` |
 | `hybrid_playback` | Prefer matching local lossless files in Apple Music queues (`--hybrid` enables for the current launch only) | `false` |
 | `discord_rpc` | Enable Discord Rich Presence (`--no-discord` overrides at runtime) | `true` |

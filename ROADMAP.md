@@ -12,7 +12,7 @@ This document tracks implemented milestones and planned features for **vibez**.
 - **Synced Lyrics (`y`)** — LRCLIB integration with line & word highlighting and lyric-to-timestamp seeking
 - **AI-powered Vibe Mode (`v`)** — automatic detection of local LLM runtimes (Ollama, LM Studio, `llama.cpp`) with transparent fallback to the built-in keyword mood planner
 - **Discovery (`d`) & Radio (`R`) Modes** — adjustable similarity engine and track-seeded endless stations
-- **System Integration** — Linux MPRIS D-Bus + desktop icon/entry, Windows SMTC, Discord Rich Presence, Last.fm scrobbling, `--demo` mode, custom JSON themes, and verified SHA-256 self-updater
+- **System Integration** — Linux MPRIS D-Bus + desktop icon/entry, Windows SMTC, Discord Rich Presence, Last.fm scrobbling, opt-in standalone desktop notifications (`--notifications`), `--demo` mode, custom JSON themes, and verified SHA-256 self-updater
 
 ---
 
@@ -37,10 +37,6 @@ Full-track streaming via Deezer's API (OAuth 2.0 flow + search/library/playlists
 ### Tidal provider
 
 Catalog search, playlists, and lossless playback tiers via Tidal API.
-
-### Standalone desktop track-change notifications
-
-Native OS toast notifications (`org.freedesktop.Notifications` / `NSUserNotification` / Windows Toast) on track transitions, independent of MPRIS/SMTC media widgets.
 
 ---
 

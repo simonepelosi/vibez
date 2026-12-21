@@ -56,6 +56,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&memProfiling, "mem-profiling", false, "show live RSS in the header")
 	rootCmd.PersistentFlags().BoolVar(&demo, "demo", false, "run with built-in fake data — no Apple account or internet required")
 	rootCmd.PersistentFlags().BoolVar(&noUpdate, "no-update", false, "skip automatic update check on startup")
+	rootCmd.PersistentFlags().BoolVar(&desktopNotifications, "notifications", false, "enable standalone OS track-change notifications")
 	rootCmd.PersistentFlags().BoolVar(&local, "local", false, "run with local music files (no Apple account required)")
 	rootCmd.PersistentFlags().BoolVar(&hybrid, "hybrid", false, "play matching local lossless files from music_dir in Apple Music queues")
 	rootCmd.PersistentFlags().StringVar(&musicDir, "music-dir", "", "path to your music directory (saved to config)")
@@ -161,6 +162,8 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
 		stopRPC := startDiscordRPC(cfg, plyr, debugLog)
 		defer stopRPC()
+		stopNotify := startDesktopNotifications(cfg, plyr, iconPath, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		defer stopNotify()
 		_, err = prog.Run()
 		return err
 	}
@@ -184,6 +187,8 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		}
 		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
 		progRef.Store(prog)
+		stopNotify := startDesktopNotifications(cfg, p, iconPath, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
+		defer stopNotify()
 		_, err = prog.Run()
 		return err
 	}
