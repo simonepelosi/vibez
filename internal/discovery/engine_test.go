@@ -508,6 +508,17 @@ func TestFilterHelpers(t *testing.T) {
 	if u, inter := NormalizeBaseTitle("[untitled]"), NormalizeBaseTitle("(Interlude)"); u == "" || inter == "" || u == inter {
 		t.Errorf("bracket-only titles collapsed or emptied: untitled=%q interlude=%q", u, inter)
 	}
+	// Whole-word edition matching must not strip "(Left Side)", "(Monologue)", or "(Dancing With Myself)".
+	for _, keep := range []string{"Song (Left Side)", "Song (Monologue)", "Song (Dancing With Myself)"} {
+		if got := NormalizeBaseTitle(keep); got == "song" {
+			t.Errorf("NormalizeBaseTitle(%q) stripped non-edition phrase -> %q", keep, got)
+		}
+	}
+	for _, strip := range []string{"Song (Mono)", "Song (2009 Mono Remaster)", "Song (with SZA)", "Song (ft. Drake)"} {
+		if got := NormalizeBaseTitle(strip); got != "song" {
+			t.Errorf("NormalizeBaseTitle(%q) = %q, want %q", strip, got, "song")
+		}
+	}
 
 	seed := provider.Track{Artist: "Daft Punk", Title: "Get Lucky"}
 	if !IsUnwantedCover(seed, provider.Track{Artist: "Party Karaoke", Title: "Get Lucky"}) {

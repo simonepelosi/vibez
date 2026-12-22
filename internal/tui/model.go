@@ -331,7 +331,7 @@ type discoveryMode struct {
 	originSeed      *provider.Track // initial seed track when discovery started
 	prevSeed        *provider.Track // previous seed before the latest drift step
 	drift           bool            // adaptive drift: follow played/loved tracks
-	pendingDrop     bool            // drop tracks after current slot once next refill succeeds
+	pendingDrop     map[string]int  // snapshot multiset of old tail IDs to replace once next refill succeeds
 	similarity      float64         // 0.0–1.0; persists across stop/start
 	refilling       bool            // background search in progress
 	triggeredForID  string          // ID of track for which we already fired a search
@@ -343,8 +343,9 @@ type discoveryMode struct {
 	recentArtists   map[string]int // normalized artist -> times queued in this session
 	discoveredCount int
 	lastSource      string
-	retries         int // consecutive failed refill attempts (circuit breaker)
-	generation      int // increments on start/stop/similarity-change to ignore stale results
+	retries         int       // consecutive failed refill attempts on the current track
+	retryAfter      time.Time // backoff gate before retrying after a search error on the same track
+	generation      int       // increments on start/stop/similarity-change to ignore stale results
 	cancel          context.CancelFunc
 	cache           *discovery.SessionCache
 }
@@ -981,10 +982,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.lastLyricsTrackID = "" // stale; will fetch on panel open
 				}
 			}
-			// Record played tracks in Discovery session history and optionally
-			// drift the active seed as new discovered tracks start playing.
+			// Record played tracks in Discovery session history, reset per-track
+			// retry backoff so a transient outage never permanently stalls later
+			// tracks, and optionally drift the active seed.
 			if m.discovery.enabled {
 				m.recordDiscoveryPlayed(*s.Track)
+				m.discovery.retries = 0
+				m.discovery.retryAfter = time.Time{}
 			}
 			if m.discovery.enabled && m.discovery.autoMode && m.discovery.drift &&
 				m.discovery.seed != nil &&
@@ -1021,6 +1025,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// triggeredForID ensures we fire at most once per playing track.
 		if m.discovery.enabled && m.discovery.autoMode && !m.discovery.refilling &&
 			m.discovery.retries < discoveryMaxRetries &&
+			(m.discovery.retryAfter.IsZero() || !time.Now().Before(m.discovery.retryAfter)) &&
 			remainingAhead >= 0 && remainingAhead <= discovery.AutoRefillThreshold &&
 			m.discovery.triggeredForID != views.PlaybackID(*s.Track) {
 			m.discovery.triggeredForID = views.PlaybackID(*s.Track)
@@ -1244,11 +1249,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLog(fmt.Sprintf("[vibe] search error: %v", msg.err))
 			if msg.discovery {
 				m.discovery.refilling = false
-				m.discovery.pendingDrop = false
+				m.discovery.pendingDrop = nil
 				m.discovery.retries++
 				m.discovery.triggeredForID = ""
 				if m.discovery.retries >= discoveryMaxRetries {
-					m.appendLog("[discovery] max retries reached — giving up")
+					m.appendLog("[discovery] max retries reached for current track — will retry on next track")
+				} else {
+					backoff := min(30*time.Second, time.Duration(1<<(m.discovery.retries-1))*2*time.Second)
+					m.discovery.retryAfter = time.Now().Add(backoff)
 				}
 				m.syncDiscoveryView()
 			}
@@ -1274,14 +1282,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.radio {
 				skipped = m.radio.skipped
 			}
-			dedupEnd := len(m.queueTracks)
-			if msg.discovery && m.discovery.pendingDrop {
-				if curIdx := m.currentQueueIndex(m.playerState.Track); curIdx >= 0 {
-					dedupEnd = curIdx + 1
-				}
+			var dedupTracks []provider.Track
+			var dedupIDs []string
+			if msg.discovery && len(m.discovery.pendingDrop) > 0 {
+				dedupTracks, dedupIDs = m.queueExcludingPendingDrop()
+			} else {
+				dedupTracks = m.queueTracks
+				dedupIDs = m.queueIDs
 			}
-			dedupTracks := m.queueTracks[:dedupEnd]
-			dedupIDs := m.queueIDs[:min(dedupEnd, len(m.queueIDs))]
 
 			filtered := tracks[:0]
 			for _, t := range tracks {
@@ -1333,7 +1341,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, m.runRadioSearch())
 			case msg.discovery:
 				m.discovery.refilling = false
-				m.discovery.pendingDrop = false
+				m.discovery.pendingDrop = nil
 				m.discovery.triggeredForID = ""
 				m.syncDiscoveryView()
 			case msg.radio:
@@ -1392,12 +1400,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			break
 		}
 
-		// Atomically replace leftover queued tracks after the playing song once
-		// fresh discovery tracks have arrived so a failed search never wipes
-		// the user's existing queue.
-		if msg.discovery && m.discovery.pendingDrop {
-			m.discovery.pendingDrop = false
-			m.dropQueueAfterDiscoveryNow(m.playerState.Track)
+		// Atomically replace only the snapshotted old tail tracks once fresh
+		// discovery tracks have arrived so a failed search never wipes the
+		// queue and tracks manually queued mid-search are preserved.
+		if msg.discovery && len(m.discovery.pendingDrop) > 0 {
+			m.dropPendingDiscoveryTailNow(m.playerState.Track)
 		}
 
 		if m.player != nil {
@@ -1415,6 +1422,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.discovery:
 			m.discovery.refilling = false
 			m.discovery.retries = 0 // successful refill — reset circuit breaker
+			m.discovery.retryAfter = time.Time{}
 			if m.playerState.Track != nil {
 				m.discovery.triggeredForID = views.PlaybackID(*m.playerState.Track)
 			}
@@ -2938,14 +2946,63 @@ func (m *Model) stopDiscovery(logStop bool) {
 	m.discovery.seed = nil
 	m.discovery.originSeed = nil
 	m.discovery.prevSeed = nil
-	m.discovery.pendingDrop = false
+	m.discovery.pendingDrop = nil
 	m.discovery.refilling = false
 	m.discovery.triggeredForID = ""
+	m.discovery.retries = 0
+	m.discovery.retryAfter = time.Time{}
 	m.discovery.generation++
 	m.syncDiscoveryView()
 	if logStop && wasEnabled {
 		m.appendLog("[discovery] stopped")
 	}
+}
+
+// snapshotPendingDropTail captures the multiset of track PlaybackIDs currently
+// queued strictly after cur so they can be replaced once discovery results
+// arrive without disturbing any tracks the user manually queues mid-search.
+func (m *Model) snapshotPendingDropTail(cur *provider.Track) map[string]int {
+	curIdx := m.currentQueueIndex(cur)
+	if curIdx < 0 || curIdx >= len(m.queueTracks)-1 {
+		return nil
+	}
+	tail := make(map[string]int, len(m.queueTracks)-1-curIdx)
+	for i := curIdx + 1; i < len(m.queueTracks); i++ {
+		if id := views.PlaybackID(m.queueTracks[i]); id != "" {
+			tail[id]++
+		}
+	}
+	return tail
+}
+
+// queueExcludingPendingDrop returns copies of m.queueTracks and m.queueIDs
+// excluding the snapshotted old tail slots scheduled for replacement, while
+// keeping the current slot, history, and any tracks manually queued mid-search.
+func (m *Model) queueExcludingPendingDrop() ([]provider.Track, []string) {
+	if len(m.discovery.pendingDrop) == 0 {
+		return m.queueTracks, m.queueIDs
+	}
+	curIdx := m.currentQueueIndex(m.playerState.Track)
+	if curIdx < 0 {
+		return m.queueTracks, m.queueIDs
+	}
+	counts := maps.Clone(m.discovery.pendingDrop)
+	tracks := make([]provider.Track, 0, len(m.queueTracks))
+	ids := make([]string, 0, len(m.queueIDs))
+	for i, t := range m.queueTracks {
+		id := views.PlaybackID(t)
+		if i > curIdx && counts[id] > 0 {
+			counts[id]--
+			continue
+		}
+		tracks = append(tracks, t)
+		if i < len(m.queueIDs) {
+			ids = append(ids, m.queueIDs[i])
+		} else {
+			ids = append(ids, id)
+		}
+	}
+	return tracks, ids
 }
 
 // startDiscovery activates discovery mode with the configured similarity metric.
@@ -2973,11 +3030,16 @@ func (m *Model) startDiscovery(autoMode bool, n int) tea.Cmd {
 	m.discovery.seed = &seedSnap
 	m.discovery.originSeed = &originSnap
 	m.discovery.prevSeed = nil
-	m.discovery.pendingDrop = autoMode
+	if autoMode {
+		m.discovery.pendingDrop = m.snapshotPendingDropTail(&seedSnap)
+	} else {
+		m.discovery.pendingDrop = nil
+	}
 	m.discovery.similarity = sim
 	m.discovery.refilling = true // guard against double-trigger while search is in flight
 	m.discovery.triggeredForID = ""
 	m.discovery.retries = 0
+	m.discovery.retryAfter = time.Time{}
 	m.discovery.discoveredCount = 0
 	m.discovery.lastSource = ""
 	m.discovery.lovedSeeds = nil
@@ -2998,27 +3060,46 @@ func (m *Model) startDiscovery(autoMode bool, n int) tea.Cmd {
 	return m.runDiscoverySearch()
 }
 
-// dropQueueAfterDiscoveryNow removes tracks strictly after the currently
-// playing slot right before newly discovered tracks are appended.
-func (m *Model) dropQueueAfterDiscoveryNow(cur *provider.Track) {
+// dropPendingDiscoveryTailNow removes only the snapshotted old tail tracks
+// strictly after curIdx right before newly discovered tracks are appended,
+// preserving any tracks the user queued manually while the search was running.
+func (m *Model) dropPendingDiscoveryTailNow(cur *provider.Track) {
+	pending := m.discovery.pendingDrop
+	m.discovery.pendingDrop = nil
+	if len(pending) == 0 {
+		return
+	}
 	curIdx := m.currentQueueIndex(cur)
 	if curIdx < 0 || curIdx >= len(m.queueTracks)-1 {
 		return
 	}
-	origLen := len(m.queueTracks)
-	if m.player != nil {
-		for i := origLen - 1; i > curIdx; i-- {
-			_ = m.player.RemoveFromQueue(i)
+	var toRemove []int
+	for i := curIdx + 1; i < len(m.queueTracks); i++ {
+		id := views.PlaybackID(m.queueTracks[i])
+		if pending[id] > 0 {
+			pending[id]--
+			toRemove = append(toRemove, i)
 		}
 	}
-	m.queueTracks = m.queueTracks[:curIdx+1]
-	m.queueIDs = m.queueIDs[:min(curIdx+1, len(m.queueIDs))]
+	if len(toRemove) == 0 {
+		return
+	}
+	for j := len(toRemove) - 1; j >= 0; j-- {
+		idx := toRemove[j]
+		if m.player != nil {
+			_ = m.player.RemoveFromQueue(idx)
+		}
+		m.queueTracks = slices.Delete(m.queueTracks, idx, idx+1)
+		if idx < len(m.queueIDs) {
+			m.queueIDs = slices.Delete(m.queueIDs, idx, idx+1)
+		}
+	}
 	m.queue.SetTracks(m.queueTracks)
-	m.appendLog(fmt.Sprintf("[discovery] cleared %d queued track(s) ahead of the seed", origLen-curIdx-1))
+	m.appendLog(fmt.Sprintf("[discovery] cleared %d queued track(s) ahead of the seed", len(toRemove)))
 }
 
 // refreshDiscoveryQueue schedules a fresh refill at the current similarity/seed
-// and replaces upcoming tracks once the new results arrive.
+// and replaces the snapshotted upcoming tracks once the new results arrive.
 func (m *Model) refreshDiscoveryQueue() tea.Cmd {
 	if !m.discovery.enabled {
 		return nil
@@ -3026,8 +3107,9 @@ func (m *Model) refreshDiscoveryQueue() tea.Cmd {
 	m.cancelDiscoverySearch()
 	m.discovery.generation++
 	m.discovery.refilling = true
-	m.discovery.pendingDrop = true
+	m.discovery.pendingDrop = m.snapshotPendingDropTail(m.playerState.Track)
 	m.discovery.retries = 0
+	m.discovery.retryAfter = time.Time{}
 	m.discovery.triggeredForID = ""
 	m.syncDiscoveryView()
 	m.appendLog(fmt.Sprintf("[discovery] refreshing queue (similarity %.0f%%)", m.discovery.similarity*100))
@@ -3141,22 +3223,27 @@ func (m *Model) revertDiscoverySeedAfterDislike(disliked provider.Track) {
 
 // applyDiscoveryRatingFeedback updates active discovery session signals when
 // the user marks a track as Loved (f), Suggest Less (x), or clears a rating.
-// It returns an optional queue-removal command and an optional refill command
-// separately so callers can sequence removals before player.Next() and refill.
+// Undoing a dislike always clears skipped/disliked state even when discovery
+// is currently stopped, since skipped persists across restarts.
 func (m *Model) applyDiscoveryRatingFeedback(t provider.Track, rating, prev provider.Rating) (removeCmd, refillCmd tea.Cmd) {
-	if !m.discovery.enabled || (t.Title == "" && t.Artist == "") {
+	if t.Title == "" && t.Artist == "" {
 		return nil, nil
 	}
 	switch rating {
 	case provider.RatingNone:
 		if prev == provider.RatingDisliked {
 			m.unbanDiscoveryTrack(t)
-			m.appendLog(fmt.Sprintf("[discovery] cleared dislike ban for %s — %s", t.Artist, t.Title))
+			if m.discovery.enabled {
+				m.appendLog(fmt.Sprintf("[discovery] cleared dislike ban for %s — %s", t.Artist, t.Title))
+			}
 		}
 		return nil, nil
 
 	case provider.RatingLoved:
 		m.unbanDiscoveryTrack(t)
+		if !m.discovery.enabled {
+			return nil, nil
+		}
 		id := views.PlaybackID(t)
 		exists := false
 		for _, prevLoved := range m.discovery.lovedSeeds {
@@ -3184,6 +3271,9 @@ func (m *Model) applyDiscoveryRatingFeedback(t provider.Track, rating, prev prov
 		return nil, nil
 
 	case provider.RatingDisliked:
+		if !m.discovery.enabled {
+			return nil, nil
+		}
 		if m.discovery.skipped == nil {
 			m.discovery.skipped = make(map[string]bool)
 		}
@@ -4270,16 +4360,9 @@ func (m *Model) runDiscoverySearch() tea.Cmd {
 	lfm := m.discoveryLastfmClient()
 	planner := m.vibePlanner
 
-	// When pendingDrop is set, tracks strictly after the current slot will be
-	// replaced once results arrive, so only exclude up to the current slot.
-	exclEnd := len(m.queueTracks)
-	if m.discovery.pendingDrop {
-		if curIdx := m.currentQueueIndex(m.playerState.Track); curIdx >= 0 {
-			exclEnd = curIdx + 1
-		}
-	}
-	exclTracks := m.queueTracks[:exclEnd]
-	exclIDs := m.queueIDs[:min(exclEnd, len(m.queueIDs))]
+	// When pendingDrop holds a snapshotted old tail, exclude only the tracks
+	// that will remain (up to curIdx plus any tracks manually queued mid-search).
+	exclTracks, exclIDs := m.queueExcludingPendingDrop()
 
 	// Snapshot exclusion sets, loved seeds, disliked artists, and recency map
 	// so the background goroutine never races with the Bubble Tea loop.

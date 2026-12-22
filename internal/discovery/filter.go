@@ -98,9 +98,12 @@ func IsDislikedArtist(credit string, disliked map[string]bool) bool {
 	return false
 }
 
-var editionSuffixMarkers = []string{
+var editionSuffixWords = []string{
 	"remaster",
+	"remastered",
+	"remastering",
 	"reissue",
+	"reissued",
 	"deluxe",
 	"expanded",
 	"anniversary",
@@ -116,12 +119,9 @@ var editionSuffixMarkers = []string{
 	"clean version",
 	"mono",
 	"stereo",
-	"feat.",
-	"feat ",
-	"ft.",
-	"ft ",
-	"featuring ",
-	"with ",
+	"feat",
+	"ft",
+	"featuring",
 }
 
 func isEditionOrCreditSuffix(s string) bool {
@@ -129,8 +129,14 @@ func isEditionOrCreditSuffix(s string) bool {
 	if low == "" {
 		return false
 	}
-	for _, m := range editionSuffixMarkers {
-		if strings.Contains(low, m) {
+	// Treat "with ..." as a featured-artist credit only at the start of the
+	// parenthetical/suffix (e.g. "(with Pharrell)"), not inside phrases like
+	// "(Dancing With Myself)".
+	if strings.HasPrefix(low, "with ") {
+		return true
+	}
+	for _, m := range editionSuffixWords {
+		if containsWords(low, m) {
 			return true
 		}
 	}

@@ -389,7 +389,7 @@ func TestDiscoveryV2_AdaptiveDriftLoveAndCommands(t *testing.T) {
 	if cmd == nil || m.discovery.generation <= genBefore {
 		t.Fatalf(":discover refresh should bump generation and return refill cmd (gen %d -> %d)", genBefore, m.discovery.generation)
 	}
-	if len(m.queueTracks) != 3 || !m.discovery.pendingDrop {
+	if len(m.queueTracks) != 3 || len(m.discovery.pendingDrop) == 0 {
 		t.Fatalf(":discover refresh should defer drop until results arrive, got len=%d pendingDrop=%v", len(m.queueTracks), m.discovery.pendingDrop)
 	}
 	_, _ = m.Update(vibeResultMsg{
@@ -431,6 +431,109 @@ func TestDiscoveryV2_RadioKeepsPart2DistinctAndLastfmConfigToggle(t *testing.T) 
 	mOn := New(cfgOn, &mockProvider{}, newMockPlayer(), Options{})
 	if mOn.discoveryLastfmClient() == nil {
 		t.Fatal("discoveryLastfmClient() should return client by default when API key is configured")
+	}
+}
+
+func TestDiscoveryV2_OutageBackoffAndRetryResetOnTrackChange(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	t1 := provider.Track{ID: "t1", Title: "Track 1", Artist: "Artist 1"}
+	t2 := provider.Track{ID: "t2", Title: "Track 2", Artist: "Artist 2"}
+	m.playerState.Track = &t1
+	m.queueTracks = []provider.Track{t1, t2}
+	m.queueIDs = []string{"t1", "t2"}
+
+	_ = m.startDiscovery(true, 4)
+	// First search errors: backoff gate must prevent the immediate next player
+	// tick on the same track from burning all retries at once.
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		err:          errors.New("temporary outage"),
+	})
+	if m.discovery.retries != 1 || m.discovery.retryAfter.IsZero() {
+		t.Fatalf("expected retries=1 and non-zero retryAfter, got retries=%d retryAfter=%v", m.discovery.retries, m.discovery.retryAfter)
+	}
+	_, _ = m.Update(playerStateMsg(player.State{Track: &t1, Playing: true}))
+	if m.discovery.refilling {
+		t.Fatal("immediate player update during retry backoff should not start another search")
+	}
+
+	// Even if retries were exhausted on t1, advancing to t2 resets retries and recovers auto-discovery.
+	m.discovery.retries = discoveryMaxRetries
+	_, _ = m.Update(playerStateMsg(player.State{Track: &t2, Playing: true}))
+	if m.discovery.retries != 0 {
+		t.Errorf("retries after advancing to next track = %d, want 0", m.discovery.retries)
+	}
+	if !m.discovery.refilling {
+		t.Fatal("auto-discovery did not recover on the next track after outage")
+	}
+}
+
+func TestDiscoveryV2_MidSearchUserQueuedTrackIsPreserved(t *testing.T) {
+	imp := &indexedMockPlayer{mockPlayer: newMockPlayer(), queueIdx: 0}
+	m := New(testCfg(), &mockProvider{}, imp, Options{})
+	seed := provider.Track{ID: "seed", Title: "Seed", Artist: "Seed Artist"}
+	old1 := provider.Track{ID: "old1", Title: "Old 1", Artist: "Old Artist"}
+	old2 := provider.Track{ID: "old2", Title: "Old 2", Artist: "Old Artist"}
+	userPick := provider.Track{ID: "user1", Title: "User Pick", Artist: "Manual Artist"}
+
+	m.playerState.Track = &seed
+	m.queueTracks = []provider.Track{seed, old1, old2}
+	m.queueIDs = []string{"seed", "old1", "old2"}
+
+	_ = m.startDiscovery(true, 4)
+
+	// User manually appends a track while the discovery search is in flight.
+	m.queueTracks = append(m.queueTracks, userPick)
+	m.queueIDs = append(m.queueIDs, "user1")
+
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		tracks:       []provider.Track{{ID: "d1", Title: "Discovered", Artist: "Fresh Artist"}},
+	})
+	if len(m.queueTracks) != 3 ||
+		m.queueTracks[0].ID != "seed" ||
+		m.queueTracks[1].ID != "user1" ||
+		m.queueTracks[2].ID != "d1" {
+		t.Fatalf("expected user-queued track preserved while old tail dropped, got %+v", m.queueTracks)
+	}
+}
+
+func TestDiscoveryV2_UndoDislikeWhileDiscoveryStoppedClearsSkipped(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	tr := provider.Track{ID: "x1", CatalogID: "x1", Title: "Song X", Artist: "Artist X"}
+	m.playerState.Track = &tr
+	_ = m.startDiscovery(true, 4)
+	m.discovery.refilling = false
+
+	// Dislike records track in skipped.
+	_, _ = m.Update(rateSongMsg{
+		trackID:   "x1",
+		catalogID: "x1",
+		title:     "Song X",
+		track:     tr,
+		rating:    provider.RatingDisliked,
+		prev:      provider.RatingNone,
+	})
+	if !m.discovery.skipped["x1"] {
+		t.Fatal("expected x1 in skipped after dislike")
+	}
+
+	// Stop discovery, then undo dislike: skipped must be cleared so restarting discovery does not exclude it.
+	m.stopDiscovery(true)
+	_, _ = m.Update(rateSongMsg{
+		trackID:   "x1",
+		catalogID: "x1",
+		title:     "Song X",
+		track:     tr,
+		rating:    provider.RatingNone,
+		prev:      provider.RatingDisliked,
+	})
+	if m.discovery.skipped["x1"] || m.discovery.skipped[discovery.RawTrackKey(tr.Artist, tr.Title)] {
+		t.Fatalf("undoing dislike while discovery stopped left track in skipped: %v", m.discovery.skipped)
 	}
 }
 
