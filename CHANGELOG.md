@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] — 2026-12-22
+
+### Added
+- **Discovery v2 multi-source recommendation engine (`internal/discovery`, #316)** — replaces the static artist-pool fallback with real similarity blending across Apple Music catalog relationships (`GetSongArtistID`, `GetSimilarArtists`, `GetArtistTopSongs`, 1st/2nd-hop expansion, Track Stations, and Discovery Station/Feed), Last.fm's public read-only similarity & tag graph (`track.getSimilar`, `artist.getSimilar`, `track.getTopTags`, `tag.getTopTracks`; disable with `"discovery_lastfm": false`, never called in `--local` or `--demo`), optional fast on-device AI rescue (`apple-fm`/`ollama`/`lmstudio`/`llamacpp`), bounded `SessionCache`, consensus scoring, independent sub-timeouts so slow external sources never starve fallback queries, and offline `--local` library scoring by artist, genre, era, variety, and recency.
+- **Discovery lookahead queue, adaptive drift & live `f`/`x` feedback (#316)** — auto-mode discovery now preserves the existing queue until results arrive (dropping only the snapshotted old tail while keeping tracks manually queued mid-search), uses `QueueIndex()` for duplicate entries, buffers 4 tracks ahead (`AutoRefillThreshold = 2`), cancels and debounces rapid `+`/`-` adjustments, backs off retries on outages and resets on the next track, adds adaptive seed drift (`D` / `:discover drift`) and `:discover refresh`, surfaces source/count/drift telemetry in the panel, enforces artist diversity and strict title+artist matching with whole-word edition-only deduplication and cover/karaoke filtering, lifts `x` dislike bans on undo (even while stopped), handles multi-artist collaborations without banning `"Unknown Artist"`, and reverts drifted seeds on dislike (thanks to `@ianswope` for the thorough review).
+
 ## [2.4.0] — 2026-12-21
 
 ### Added
