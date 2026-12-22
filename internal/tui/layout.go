@@ -537,7 +537,11 @@ func (m *Model) renderSplitCards(sb *strings.Builder, totalW, panelH int) {
 	vSuffix := ""
 	if m.discovery.enabled {
 		vTitle = "Discovery"
-		vSuffix = "● live"
+		if m.discovery.drift {
+			vSuffix = "↻ drift"
+		} else {
+			vSuffix = "● live"
+		}
 	} else if badge := m.vibe.BackendBadge(); badge != "" {
 		vSuffix = badge
 	}

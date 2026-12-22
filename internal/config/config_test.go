@@ -666,3 +666,34 @@ func TestListeningHistoryEnabled(t *testing.T) {
 		t.Error("listening_history=false was lost on save")
 	}
 }
+
+func TestDiscoveryLastfmEnabled(t *testing.T) {
+	var nilCfg *config.Config
+	if !nilCfg.DiscoveryLastfmEnabled() {
+		t.Error("a nil config must default discovery_lastfm to true")
+	}
+	if !(&config.Config{}).DiscoveryLastfmEnabled() {
+		t.Error("an unset discovery_lastfm must default to true")
+	}
+
+	path := writeCfg(t, map[string]any{"discovery_lastfm": false})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DiscoveryLastfmEnabled() {
+		t.Error("discovery_lastfm=false must disable Last.fm discovery")
+	}
+
+	out := filepath.Join(t.TempDir(), "saved.json")
+	if err := cfg.Save(out); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DiscoveryLastfmEnabled() {
+		t.Error("discovery_lastfm=false was lost on save")
+	}
+}

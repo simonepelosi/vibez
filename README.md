@@ -70,7 +70,7 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 - **Local AI planners (auto) & opt-in CLI/ACP agents** — `"auto"` uses only local on-device runtimes (**◉ Ollama** on `:11434`, **◈ LM Studio** on `:1234`, a custom `"vibe_endpoint"`, or **⌘ macOS 26+ Apple FoundationModels** on Apple Silicon) and falls back instantly to the built-in keyword mood engine (**⌕ Keyword**). Installed CLI agents (**π `omp`**, **✳ `claude`**, **✦ `gemini`**, **⎔ `codex`**, **❖ `copilot`**, **⟡ `opencode`**, **◇ `llm`**) and warm idle-reaped ACP sessions (`gemini-acp`, `opencode-acp`, `codex-acp`, or `"vibe_acp": true`) can be opted into explicitly via `:vibe <backend> [model]` or `"vibe_backend"`, running in a hermetic tool-disabled sandbox
 - **Switch backends anytime** — run `:vibe` to inspect the active planner or `:vibe <auto|apple-fm|ollama|lmstudio|llamacpp|omp|gemini|gemini-acp|copilot|opencode|opencode-acp|claude|codex|codex-acp|llm|keyword> [model]` (e.g. `:vibe apple-fm`, `:vibe gemini-acp`, or `:vibe ollama qwen2.5:7b`) to switch on the fly
 - **Catalog-grounded results** — resolves `(Artist, Title)` seed tracks and search queries in parallel against your active provider (filtering out karaoke/tribute covers)
-- **Discovery Mode (`d` / `:discover <n>|auto`)** — open a 5-step similarity picker (`same artist` to `pure discovery`), dial similarity live with `+`/`-`, and auto-queue related tracks continuously or in batches
+- **Discovery Mode (`d` / `:discover <n>|auto|drift|refresh`)** — open a 5-step similarity picker (`same artist` to `pure discovery`), dial similarity live with `+`/`-`, toggle adaptive seed drift with `D`, and auto-queue 4 tracks ahead from Apple Music Similar Artists & Track Stations, Last.fm's public similarity/tag graph (release builds query Last.fm with the embedded API key without requiring `vibez auth lastfm login`; disable anytime with `"discovery_lastfm": false`, and never used in `--local` or `--demo`), optional fast local AI rescue, and offline metadata scoring in `--local` mode — with live `f` (Love) / `x` (Suggest Less) feedback, artist diversity, cover/karaoke filtering, and source attribution in the panel
 - **Radio Mode (`R` / `ctrl+r`)** — seed an endless Apple Music station from the playing track, a queued track, or a search result
 
 ### 📂 Local & Hybrid Playback (`--local` / `--hybrid`)
@@ -313,6 +313,7 @@ Set `"theme": "<name>"` in `config.json` and restart vibez.
 | `e` | Toggle Equalizer panel |
 | `v` | Focus Vibe Mode input |
 | `d` | Open Discovery similarity picker / toggle Discovery Mode off |
+| `D` | Toggle Discovery adaptive seed drift (`locked` ↔ `drift`) while Discovery is active |
 | `R` | Toggle Radio Mode seeded by the currently playing track |
 | `?` | Toggle About & support panel |
 | `:q` / `ctrl+c` | Quit |
@@ -380,7 +381,7 @@ Search retains your last query, result list, scroll offset, and open artist view
 
 ### Discovery (`d`) & About (`?`)
 
-- **Discovery picker:** `↑`/`↓` or `j`/`k` choose similarity preset (`0.95` same artist → `0.10` pure discovery), `enter` confirms, `+`/`-` adjust on the fly, `d` stops discovery.
+- **Discovery picker:** `↑`/`↓` or `j`/`k` choose similarity preset (`0.95` same artist → `0.10` pure discovery), `enter` confirms (clearing leftover tracks ahead in auto mode and buffering 4 tracks), `+`/`-` adjust on the fly, `D` toggles adaptive seed drift, `f`/`x` feed live Love/Suggest-Less preferences into the session, `d` stops discovery.
 - **About (`?`):** `enter` or `d` opens the Ko-fi support page in your browser.
 
 ### Command mode (`:`)
@@ -390,7 +391,7 @@ Press `:` anywhere to open the command bar. Use `↑`/`↓` (`ctrl+p`/`ctrl+n`) 
 | Command | Description |
 |---------|-------------|
 | `:save <name>` (or `:save-playlist <name>`) | Save the current queue as an Apple Music playlist |
-| `:discover <n>\|auto` | Queue *n* discovered songs once, or auto-discover continuously |
+| `:discover <n>\|auto\|drift\|refresh` | Queue *n* discovered songs once, auto-discover with lookahead, toggle adaptive seed drift, or refresh upcoming discovered tracks |
 | `:vol <0-100>` | Set playback volume (e.g. `:vol 80`) |
 | `:vol +n` / `:vol -n` | Adjust volume by ±*n*% (or `:vol` to display current level) |
 | `:mute` | Toggle mute and restore previous level |
@@ -440,6 +441,7 @@ Configuration is stored as JSON at `~/.config/vibez/config.json` on Linux/macOS 
 | `discord_rpc` | Enable Discord Rich Presence (`--no-discord` overrides at runtime) | `true` |
 | `discord_client_id` | Custom Discord application ID override | `""` |
 | `listening_history` | Report plays to Apple Music (Recently Played, Replay, recommendations). Apple's own "Use Listening History" account setting still applies | `true` |
+| `discovery_lastfm` | Query Last.fm's public similarity/tag API with the seed artist & title during Discovery Mode (uses the embedded/configured API key even without Last.fm login; never used in `--local` or `--demo`) | `true` |
 | `vibe_backend` | Vibe planner: `"auto"`, `"apple-fm"` (macOS 26+ on-device), `"ollama"`, `"lmstudio"`, `"llamacpp"`, `"openai"`, CLI/ACP agents (`"omp"`, `"claude"`, `"gemini"`, `"gemini-acp"`, `"opencode"`, `"opencode-acp"`, `"codex"`, `"codex-acp"`, `"copilot"`, `"llm"`), `"keyword"` | `"auto"` |
 | `vibe_acp` | Keep a warm idle-reaped (5 min TTL) ACP stdio session for ACP-capable CLI backends (`gemini`, `opencode`) | `false` |
 | `vibe_model` | Optional model name override for the Vibe LLM planner | auto-detected |

@@ -118,6 +118,36 @@ func (c *Client) get(method string, params map[string]string) ([]byte, error) {
 	return c.doRequest(req)
 }
 
+// getPublic makes an unsigned read-only GET request using only api_key
+// (for public catalog endpoints such as track.getSimilar and artist.getSimilar).
+func (c *Client) getPublic(ctx context.Context, method string, params map[string]string) ([]byte, error) {
+	if c == nil || strings.TrimSpace(c.apiKey) == "" {
+		return nil, errors.New("last.fm api key not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+	}
+
+	vals := url.Values{}
+	for k, v := range params {
+		vals.Set(k, v)
+	}
+	vals.Set("method", method)
+	vals.Set("api_key", c.apiKey)
+	vals.Set("format", "json")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiEndpoint()+"?"+vals.Encode(), http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("building last.fm request: %w", err)
+	}
+	return c.doRequest(req)
+}
+
 func (c *Client) signedValues(method string, params map[string]string, includeSession bool) url.Values {
 	signed := make(map[string]string, len(params)+4)
 	maps.Copy(signed, params)
