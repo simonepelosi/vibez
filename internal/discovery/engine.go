@@ -38,7 +38,9 @@ const (
 	SameArtistThreshold = 0.85
 
 	maxResolveConcurrency = 4
-	aiRescueTimeout       = 8 * time.Second
+	primarySourceTimeout  = 8 * time.Second
+	lastfmSourceTimeout   = 4 * time.Second
+	aiRescueTimeout       = 5 * time.Second
 )
 
 // SimilarArtistsProvider is optionally implemented by providers that expose
@@ -116,8 +118,7 @@ func (p *candidatePool) add(t provider.Track, score float64, source string, req 
 	if !allowSameArtist && isSame {
 		return
 	}
-	normArtist := NormalizeArtist(t.Artist)
-	if req.Similarity < SameArtistThreshold && req.DislikedArtists[normArtist] {
+	if req.Similarity < SameArtistThreshold && IsDislikedArtist(t.Artist, req.DislikedArtists) {
 		return
 	}
 
@@ -269,18 +270,23 @@ func Recommend(ctx context.Context, req Request) (Result, error) {
 	pool := newCandidatePool()
 	simProv, hasSimProv := req.Provider.(SimilarArtistsProvider)
 
+	// Give primary sources a bounded sub-deadline so a slow/hanging external
+	// source (e.g. Last.fm) never consumes the entire parent context and
+	// starves the fallback query rescue.
+	primaryCtx, primaryCancel := subTimeout(ctx, primarySourceTimeout, 0.55)
 	switch {
 	case req.Similarity >= SameArtistThreshold:
-		collectSameArtist(ctx, req, simProv, hasSimProv, pool)
+		collectSameArtist(primaryCtx, req, simProv, hasSimProv, pool)
 	case req.Similarity >= 0.65:
-		collectSimilarBand(ctx, req, simProv, hasSimProv, pool)
+		collectSimilarBand(primaryCtx, req, simProv, hasSimProv, pool)
 	case req.Similarity >= 0.45:
-		collectGenreBand(ctx, req, simProv, hasSimProv, pool)
+		collectGenreBand(primaryCtx, req, simProv, hasSimProv, pool)
 	case req.Similarity >= 0.20:
-		collectExploringBand(ctx, req, simProv, hasSimProv, pool)
+		collectExploringBand(primaryCtx, req, simProv, hasSimProv, pool)
 	default:
-		collectPureDiscoveryBand(ctx, req, pool)
+		collectPureDiscoveryBand(primaryCtx, req, pool)
 	}
+	primaryCancel()
 
 	// Smart rescue 1: if primary sources produced fewer tracks than requested
 	// and a fast on-device AI planner is available, ask it for targeted ideas.
@@ -391,7 +397,9 @@ func collectSimilarBand(ctx context.Context, req Request, simProv SimilarArtists
 	// 3. Last.fm high-match track.getSimilar + artist.getSimilar.
 	if req.Lastfm != nil {
 		wg.Go(func() {
-			collectLastfmSimilar(ctx, req, 0.25, 1.0, 5, 2, true, pool)
+			lfmCtx, cancel := subTimeout(ctx, lastfmSourceTimeout, 0.50)
+			defer cancel()
+			collectLastfmSimilar(lfmCtx, req, 0.25, 1.0, 5, 2, true, pool)
 		})
 	}
 
@@ -424,10 +432,14 @@ func collectGenreBand(ctx context.Context, req Request, simProv SimilarArtistsPr
 	// 3. Last.fm mid-match similar tracks + primary micro-genre tag top tracks.
 	if req.Lastfm != nil {
 		wg.Go(func() {
-			collectLastfmSimilar(ctx, req, 0.05, 0.65, 3, 2, false, pool)
+			lfmCtx, cancel := subTimeout(ctx, lastfmSourceTimeout, 0.50)
+			defer cancel()
+			collectLastfmSimilar(lfmCtx, req, 0.05, 0.65, 3, 2, false, pool)
 		})
 		wg.Go(func() {
-			collectLastfmTags(ctx, req, 0, 2, false, pool)
+			lfmCtx, cancel := subTimeout(ctx, lastfmSourceTimeout, 0.50)
+			defer cancel()
+			collectLastfmTags(lfmCtx, req, 0, 2, false, pool)
 		})
 	}
 
@@ -447,7 +459,9 @@ func collectExploringBand(ctx context.Context, req Request, simProv SimilarArtis
 	// 2. Last.fm secondary tags + adjacent genre tag tracks.
 	if req.Lastfm != nil {
 		wg.Go(func() {
-			collectLastfmTags(ctx, req, 1, 3, false, pool)
+			lfmCtx, cancel := subTimeout(ctx, lastfmSourceTimeout, 0.50)
+			defer cancel()
+			collectLastfmTags(lfmCtx, req, 1, 3, false, pool)
 		})
 	}
 
@@ -470,8 +484,10 @@ func collectPureDiscoveryBand(ctx context.Context, req Request, pool *candidateP
 	// 2. Last.fm orthogonal cross-genre tags.
 	if req.Lastfm != nil {
 		wg.Go(func() {
+			lfmCtx, cancel := subTimeout(ctx, lastfmSourceTimeout, 0.50)
+			defer cancel()
 			excludeTags := slices.Clone(req.Seed.Genres)
-			if tags, err := cachedLastfmTags(ctx, req.Lastfm, req.Cache, req.Seed.Artist, req.Seed.Title); err == nil {
+			if tags, err := cachedLastfmTags(lfmCtx, req.Lastfm, req.Cache, req.Seed.Artist, req.Seed.Title); err == nil {
 				excludeTags = append(excludeTags, tags...)
 			}
 			tags := DiverseDiscoveryTags(excludeTags)
@@ -480,7 +496,7 @@ func collectPureDiscoveryBand(ctx context.Context, req Request, pool *candidateP
 			}
 			var targets []lastfm.SimilarTrack
 			for _, tag := range tags {
-				tt, err := cachedLastfmTagTracks(ctx, req.Lastfm, req.Cache, tag)
+				tt, err := cachedLastfmTagTracks(lfmCtx, req.Lastfm, req.Cache, tag)
 				if err != nil || len(tt) == 0 {
 					continue
 				}
@@ -491,7 +507,7 @@ func collectPureDiscoveryBand(ctx context.Context, req Request, pool *candidateP
 					targets = append(targets, tt[i])
 				}
 			}
-			resolveLastfmTargets(ctx, req, targets, "Last.fm tags", 0.85, false, pool)
+			resolveLastfmTargets(lfmCtx, req, targets, "Last.fm tags", 0.85, false, pool)
 		})
 	}
 
@@ -533,8 +549,7 @@ func collectAppleSimilarArtists(
 	// Filter disliked artists and rotate away from over-used artists.
 	filtered := make([]provider.Artist, 0, len(window))
 	for _, a := range window {
-		na := NormalizeArtist(a.Name)
-		if req.DislikedArtists[na] {
+		if IsDislikedArtist(a.Name, req.DislikedArtists) {
 			continue
 		}
 		if !allowSameArtist && SameArtist(req.Seed.Artist, a.Name) {
@@ -622,7 +637,7 @@ func collectAppleSecondHop(ctx context.Context, req Request, simProv SimilarArti
 			continue
 		}
 		for _, a := range hop {
-			if firstHopSet[a.ID] || seen[a.ID] || req.DislikedArtists[NormalizeArtist(a.Name)] {
+			if firstHopSet[a.ID] || seen[a.ID] || IsDislikedArtist(a.Name, req.DislikedArtists) {
 				continue
 			}
 			seen[a.ID] = true
@@ -689,7 +704,7 @@ func collectLastfmSimilar(
 		if !allowSameArtist && SameArtist(req.Seed.Artist, st.Artist) {
 			continue
 		}
-		if req.DislikedArtists[NormalizeArtist(st.Artist)] {
+		if IsDislikedArtist(st.Artist, req.DislikedArtists) {
 			continue
 		}
 		if req.ExcludeKeys[RawTrackKey(st.Artist, st.Title)] || req.ExcludeKeys[TrackKey(st.Artist, st.Title)] {
@@ -721,7 +736,7 @@ func collectLastfmSimilar(
 		if sa.Match > 0 && (sa.Match < minMatch || sa.Match > maxMatch) {
 			continue
 		}
-		if req.DislikedArtists[NormalizeArtist(sa.Name)] {
+		if IsDislikedArtist(sa.Name, req.DislikedArtists) {
 			continue
 		}
 		if !allowSameArtist && SameArtist(req.Seed.Artist, sa.Name) {
@@ -797,7 +812,7 @@ func collectLastfmTags(ctx context.Context, req Request, tagStart, tagEnd int, a
 			if !allowSameArtist && SameArtist(req.Seed.Artist, st.Artist) {
 				continue
 			}
-			if req.DislikedArtists[NormalizeArtist(st.Artist)] {
+			if IsDislikedArtist(st.Artist, req.DislikedArtists) {
 				continue
 			}
 			targets = append(targets, st)
@@ -904,7 +919,7 @@ func collectRecommendationsTracks(ctx context.Context, req Request, pureDiscover
 }
 
 func collectAIRescue(ctx context.Context, req Request, pool *candidatePool) {
-	aiCtx, cancel := context.WithTimeout(ctx, aiRescueTimeout)
+	aiCtx, cancel := subTimeout(ctx, aiRescueTimeout, 0.50)
 	defer cancel()
 
 	bandDesc := similarityBandDescription(req.Similarity)
@@ -1149,6 +1164,24 @@ func formatSourceSummary(sources []string, req Request) string {
 		sources = sources[:2]
 	}
 	return strings.Join(sources, " · ")
+}
+
+func subTimeout(ctx context.Context, maxDur time.Duration, fraction float64) (context.Context, context.CancelFunc) {
+	dur := maxDur
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return context.WithCancel(ctx) //nolint:gosec // caller defers cancel
+		}
+		scaled := time.Duration(float64(rem) * fraction)
+		if scaled < 50*time.Millisecond && rem > 100*time.Millisecond {
+			scaled = 50 * time.Millisecond
+		}
+		if scaled > 0 && scaled < dur {
+			dur = scaled
+		}
+	}
+	return context.WithTimeout(ctx, dur)
 }
 
 func dedupeStrings(in []string) []string {

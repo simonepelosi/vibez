@@ -69,7 +69,7 @@ func recommendLocal(ctx context.Context, req Request) (Result, error) {
 			continue
 		}
 		normArtist := NormalizeArtist(t.Artist)
-		if !sameArtistOnly && req.DislikedArtists[normArtist] {
+		if !sameArtistOnly && IsDislikedArtist(t.Artist, req.DislikedArtists) {
 			continue
 		}
 

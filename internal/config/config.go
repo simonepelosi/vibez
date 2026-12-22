@@ -80,6 +80,10 @@ type Config struct {
 	// ListeningHistory reports plays to Apple Music so they appear in Recently
 	// Played and shape recommendations (defaults to true; #298).
 	ListeningHistory *bool `json:"listening_history,omitempty"`
+	// DiscoveryLastfm enables querying Last.fm's public similarity/tag API
+	// during Discovery Mode using the embedded/configured Last.fm API key
+	// (defaults to true; never used in --local or --demo modes).
+	DiscoveryLastfm *bool `json:"discovery_lastfm,omitempty"`
 	// MCPIPC enables the opt-in local authenticated control socket/named pipe
 	// used by `vibez mcp` so external AI agents can control a running instance.
 	MCPIPC bool `json:"mcp_ipc,omitempty"`
@@ -314,6 +318,20 @@ func (c *Config) ListeningHistoryEnabled() bool {
 	return true
 }
 
+// DiscoveryLastfmEnabled reports whether Discovery Mode may query Last.fm's
+// public read-only similarity endpoints (default true).
+func (c *Config) DiscoveryLastfmEnabled() bool {
+	if c == nil {
+		return true
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	if c.DiscoveryLastfm != nil {
+		return *c.DiscoveryLastfm
+	}
+	return true
+}
+
 // MCPIPCEnabled reports whether the opt-in local MCP control IPC server is enabled.
 func (c *Config) MCPIPCEnabled() bool {
 	if c == nil {
@@ -462,6 +480,11 @@ func (c *Config) forPersistence() *Config {
 		b := *c.ListeningHistory
 		historyCopy = &b
 	}
+	var discoveryLastfmCopy *bool
+	if c.DiscoveryLastfm != nil {
+		b := *c.DiscoveryLastfm
+		discoveryLastfmCopy = &b
+	}
 	out := &Config{
 		AppleDeveloperToken:  c.AppleDeveloperToken,
 		AppleUserToken:       c.AppleUserToken,
@@ -485,6 +508,7 @@ func (c *Config) forPersistence() *Config {
 		DiscordRPC:           discordCopy,
 		DiscordClientID:      c.DiscordClientID,
 		ListeningHistory:     historyCopy,
+		DiscoveryLastfm:      discoveryLastfmCopy,
 		MCPIPC:               c.MCPIPC,
 		VibeBackend:          c.VibeBackend,
 		VibeACP:              c.VibeACP,

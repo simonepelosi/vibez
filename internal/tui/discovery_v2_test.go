@@ -1,17 +1,33 @@
 package tui
 
 import (
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/simone-vibes/vibez/internal/config"
 	"github.com/simone-vibes/vibez/internal/discovery"
 	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/provider"
 	"github.com/simone-vibes/vibez/internal/tui/views"
 )
 
-func TestDiscoveryV2_AutoModeDropsQueueAheadAndUsesLookaheadRefill(t *testing.T) {
+type indexedMockPlayer struct {
+	*mockPlayer
+	queueIdx   int
+	removedIdx []int
+}
+
+func (p *indexedMockPlayer) QueueIndex() int { return p.queueIdx }
+
+func (p *indexedMockPlayer) RemoveFromQueue(idx int) error {
+	p.removedIdx = append(p.removedIdx, idx)
+	return p.mockPlayer.RemoveFromQueue(idx)
+}
+
+func TestDiscoveryV2_AutoModeDropsQueueOnResultsAndUsesLookaheadRefill(t *testing.T) {
 	mp := newMockPlayer()
 	prov := &searchMockProvider{tracks: []provider.Track{
 		{ID: "d1", Title: "Fresh 1", Artist: "Artist 1"},
@@ -29,7 +45,8 @@ func TestDiscoveryV2_AutoModeDropsQueueAheadAndUsesLookaheadRefill(t *testing.T)
 	}
 	m.queueIDs = []string{"seed", "old1", "old2"}
 
-	// Confirming a metric starts continuous auto-discovery with lookahead cap.
+	// Confirming a metric starts auto-discovery with lookahead cap, preserving
+	// the existing queue until results arrive so a failed search loses nothing.
 	_, cmd := m.Update(views.DiscoveryMetricSelectedMsg{Similarity: 0.75})
 	if !m.discovery.enabled || !m.discovery.autoMode {
 		t.Fatalf("expected auto discovery enabled, got enabled=%v auto=%v", m.discovery.enabled, m.discovery.autoMode)
@@ -37,20 +54,23 @@ func TestDiscoveryV2_AutoModeDropsQueueAheadAndUsesLookaheadRefill(t *testing.T)
 	if m.discovery.refillCap != discovery.DefaultAutoRefillCap {
 		t.Errorf("refillCap = %d, want %d", m.discovery.refillCap, discovery.DefaultAutoRefillCap)
 	}
-	if len(m.queueTracks) != 1 || m.queueTracks[0].ID != "seed" {
-		t.Fatalf("auto discovery should clear tracks ahead of seed, got %+v", m.queueTracks)
+	if len(m.queueTracks) != 3 {
+		t.Fatalf("queue should be preserved until results arrive, got %+v", m.queueTracks)
 	}
 	if cmd == nil {
-		t.Fatal("expected sequenced drop + discovery search cmd")
+		t.Fatal("expected discovery search cmd")
 	}
 
-	// Simulate refill landing (4 tracks ahead -> total 5).
+	// Simulate refill landing (4 tracks replace old1/old2 atomically -> total 5).
 	_, _ = m.Update(vibeResultMsg{
 		discovery:       true,
 		discoveryGen:    m.discovery.generation,
 		discoverySource: "Apple similar · Last.fm",
 		tracks:          prov.tracks,
 	})
+	if len(m.queueTracks) != 5 || m.queueTracks[0].ID != "seed" || m.queueTracks[1].ID != "d1" {
+		t.Fatalf("expected leftover tracks replaced atomically on arrival, got %+v", m.queueTracks)
+	}
 	if m.discovery.discoveredCount != 4 {
 		t.Errorf("discoveredCount = %d, want 4", m.discovery.discoveredCount)
 	}
@@ -71,7 +91,86 @@ func TestDiscoveryV2_AutoModeDropsQueueAheadAndUsesLookaheadRefill(t *testing.T)
 	}
 }
 
-func TestDiscoveryV2_StaleGenerationResultsAreDropped(t *testing.T) {
+func TestDiscoveryV2_FailedFirstSearchAndRefreshPreserveQueue(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	seed := provider.Track{ID: "seed", Title: "Current", Artist: "Seed Artist"}
+	old1 := provider.Track{ID: "old1", Title: "Album Track 2", Artist: "Seed Artist"}
+	old2 := provider.Track{ID: "old2", Title: "Album Track 3", Artist: "Seed Artist"}
+	m.playerState.Track = &seed
+	m.queueTracks = []provider.Track{seed, old1, old2}
+	m.queueIDs = []string{"seed", "old1", "old2"}
+
+	// First search fails: queue must survive and triggeredForID stays empty.
+	_ = m.startDiscovery(true, 4)
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		err:          errors.New("network error"),
+	})
+	if len(m.queueTracks) != 3 || m.queueTracks[1].ID != "old1" || m.queueTracks[2].ID != "old2" {
+		t.Fatalf("failed first search wiped queue: %+v", m.queueTracks)
+	}
+	if m.discovery.triggeredForID != "" {
+		t.Errorf("failed search left triggeredForID = %q, want empty", m.discovery.triggeredForID)
+	}
+
+	// Failed ':discover refresh' must also preserve upcoming tracks.
+	_ = m.executeCommand("discover refresh")
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		err:          errors.New("network error"),
+	})
+	if len(m.queueTracks) != 3 {
+		t.Fatalf("failed refresh wiped queue: %+v", m.queueTracks)
+	}
+}
+
+func TestDiscoveryV2_DuplicateQueueEntriesUseQueueIndex(t *testing.T) {
+	// Queue is [A, B, A, C] with the SECOND A (index 2) playing.
+	// Using QueueIndex() ensures neither atomic drop nor dislike purge touches slot 2.
+	imp := &indexedMockPlayer{mockPlayer: newMockPlayer(), queueIdx: 2}
+	m := New(testCfg(), &mockProvider{}, imp, Options{})
+	a := provider.Track{ID: "A", Title: "Track A", Artist: "Artist A"}
+	b := provider.Track{ID: "B", Title: "Track B", Artist: "Artist B"}
+	c := provider.Track{ID: "C", Title: "Track C", Artist: "Artist A"}
+	m.playerState.Track = &a
+	m.queueTracks = []provider.Track{a, b, a, c}
+	m.queueIDs = []string{"A", "B", "A", "C"}
+
+	// 1. Atomic drop on discovery arrival must only remove index 3 (C), keeping [A, B, A].
+	_ = m.startDiscovery(true, 4)
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		tracks:       []provider.Track{{ID: "D", Title: "Track D", Artist: "Artist D"}},
+	})
+	if len(imp.removedIdx) != 1 || imp.removedIdx[0] != 3 {
+		t.Fatalf("removedIdx = %v, want only [3] (never touching playing index 2)", imp.removedIdx)
+	}
+	if len(m.queueTracks) != 4 || m.queueTracks[2].ID != "A" || m.queueTracks[3].ID != "D" {
+		t.Fatalf("queueTracks = %+v, want [A, B, A, D]", m.queueTracks)
+	}
+
+	// 2. Dislike purge on [A, B, A, C2] with second A playing (index 2) only purges index 3.
+	imp.removedIdx = nil
+	m.queueTracks = []provider.Track{a, b, a, c}
+	m.queueIDs = []string{"A", "B", "A", "C"}
+	m.discovery.similarity = 0.70
+	m.discovery.refilling = true // suppress refill trigger
+	_, _ = m.Update(rateSongMsg{
+		trackID: "A",
+		title:   "Track A",
+		track:   a,
+		rating:  provider.RatingDisliked,
+	})
+	if len(m.queueTracks) != 3 || m.queueTracks[0].ID != "A" || m.queueTracks[2].ID != "A" {
+		t.Fatalf("dislike purge touched playing/earlier duplicate slot: %+v", m.queueTracks)
+	}
+}
+
+func TestDiscoveryV2_StaleGenerationAndPlusMinusCancelDebounce(t *testing.T) {
 	mp := newMockPlayer()
 	m := newModel(mp)
 	seed := provider.Track{ID: "seed", Title: "Seed", Artist: "Artist"}
@@ -79,8 +178,14 @@ func TestDiscoveryV2_StaleGenerationResultsAreDropped(t *testing.T) {
 	_ = m.startDiscovery(true, 4)
 	oldGen := m.discovery.generation
 
-	// Stopping discovery bumps generation; stale result from oldGen must be ignored.
+	var cancelled atomic.Bool
+	m.discovery.cancel = func() { cancelled.Store(true) }
+
+	// Stopping discovery cancels active context and bumps generation; stale result is ignored.
 	m.stopDiscovery(true)
+	if !cancelled.Load() {
+		t.Fatal("stopDiscovery should cancel in-flight search context")
+	}
 	_, _ = m.Update(vibeResultMsg{
 		discovery:    true,
 		discoveryGen: oldGen,
@@ -90,70 +195,143 @@ func TestDiscoveryV2_StaleGenerationResultsAreDropped(t *testing.T) {
 		t.Fatalf("stale discovery result leaked into queue: %+v", m.queueTracks)
 	}
 
-	// Adjusting similarity with '+' while refilling also bumps generation.
+	// Adjusting similarity with '+' while refilling cancels old search and debounces re-search.
 	_ = m.startDiscovery(true, 4)
+	cancelled.Store(false)
+	m.discovery.cancel = func() { cancelled.Store(true) }
 	simGen := m.discovery.generation
-	_, _ = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	_, tickCmd := m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	if !cancelled.Load() {
+		t.Fatal("'+' while refilling should cancel in-flight search")
+	}
 	if m.discovery.generation == simGen {
 		t.Fatal("'+' in discovery mode should bump generation")
 	}
-	_, _ = m.Update(vibeResultMsg{
-		discovery:    true,
-		discoveryGen: simGen,
-		tracks:       []provider.Track{{ID: "stale2", Title: "Old Sim Track", Artist: "Other"}},
-	})
-	if len(m.queueTracks) != 0 {
-		t.Fatalf("stale pre-similarity-change discovery result leaked into queue: %+v", m.queueTracks)
+	if tickCmd == nil {
+		t.Fatal("'+' while refilling should schedule debounce tick")
+	}
+	// A second rapid '+' bumps generation again so the first debounce tick is ignored.
+	firstDebounceGen := m.discovery.generation
+	_, _ = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	_, staleDebounceCmd := m.Update(discoveryDebounceMsg{gen: firstDebounceGen, authGen: m.authGen})
+	if staleDebounceCmd != nil {
+		t.Fatal("stale debounce tick should not launch a search")
+	}
+	// Latest debounce tick launches exactly one search.
+	_, liveDebounceCmd := m.Update(discoveryDebounceMsg{gen: m.discovery.generation, authGen: m.authGen})
+	if liveDebounceCmd == nil {
+		t.Fatal("current debounce tick should launch a discovery search")
 	}
 }
 
-func TestDiscoveryV2_DislikeExcludesArtistAndPurgesUpcomingQueue(t *testing.T) {
+func TestDiscoveryV2_DislikeCollabUndoAndUnknownArtist(t *testing.T) {
 	mp := newMockPlayer()
 	m := newModel(mp)
-	bad1 := provider.Track{ID: "b1", CatalogID: "b1", Title: "Bad 1", Artist: "Annoying Band"}
-	bad2 := provider.Track{ID: "b2", CatalogID: "b2", Title: "Bad 2", Artist: "Annoying Band"}
+	collab := provider.Track{ID: "c1", CatalogID: "c1", Title: "Rich Flex", Artist: "Drake & 21 Savage"}
+	drakeSolo := provider.Track{ID: "d1", CatalogID: "d1", Title: "Passionfruit", Artist: "Drake"}
+	savageSolo := provider.Track{ID: "s1", CatalogID: "s1", Title: "Bank Account", Artist: "21 Savage"}
 	good := provider.Track{ID: "g1", CatalogID: "g1", Title: "Good 1", Artist: "Great Band"}
 
-	m.playerState.Track = &bad1
-	m.queueTracks = []provider.Track{bad1, bad2, good}
-	m.queueIDs = []string{"b1", "b2", "g1"}
+	m.playerState.Track = &collab
+	m.queueTracks = []provider.Track{collab, drakeSolo, savageSolo, good}
+	m.queueIDs = []string{"c1", "d1", "s1", "g1"}
 	m.discovery.enabled = true
 	m.discovery.autoMode = true
 	m.discovery.similarity = 0.70
 	m.discovery.seed = &good
 
+	// Disliking "Drake & 21 Savage" must ban and purge both Drake and 21 Savage solo tracks.
 	_, cmd := m.Update(rateSongMsg{
-		trackID:   "b1",
-		catalogID: "b1",
-		title:     "Bad 1",
-		track:     bad1,
+		trackID:   "c1",
+		catalogID: "c1",
+		title:     "Rich Flex",
+		track:     collab,
 		rating:    provider.RatingDisliked,
+		prev:      provider.RatingNone,
 	})
 	if cmd == nil {
 		t.Fatal("expected sequenced queue-removal + next + refill cmd")
 	}
-	if !m.discovery.dislikedArtists[discovery.NormalizeArtist("Annoying Band")] {
-		t.Fatal("disliked artist was not recorded in session blacklist")
+	if len(m.queueTracks) != 2 || m.queueTracks[0].ID != "c1" || m.queueTracks[1].ID != "g1" {
+		t.Fatalf("queueTracks after collab dislike = %+v, want [c1, g1]", m.queueTracks)
 	}
-	// bad2 (strictly after current slot) should have been purged; bad1 & good remain.
-	if len(m.queueTracks) != 2 || m.queueTracks[0].ID != "b1" || m.queueTracks[1].ID != "g1" {
-		t.Fatalf("queueTracks after dislike = %+v, want [b1, g1]", m.queueTracks)
+	if !discovery.IsDislikedArtist("Drake", m.discovery.dislikedArtists) ||
+		!discovery.IsDislikedArtist("21 Savage", m.discovery.dislikedArtists) {
+		t.Fatalf("collab ban missing individual artists: %v", m.discovery.dislikedArtists)
 	}
 
-	// In-flight refill returning another track by Annoying Band must be filtered out.
-	m.discovery.refilling = true
-	_, _ = m.Update(vibeResultMsg{
-		discovery:    true,
-		discoveryGen: m.discovery.generation,
-		tracks: []provider.Track{
-			{ID: "b3", Title: "Bad 3", Artist: "Annoying Band"},
-			{ID: "g2", Title: "Good 2", Artist: "Another Good Band"},
-		},
+	// Undoing the dislike (RatingNone with prev=RatingDisliked) must lift both skipped and artist ban.
+	_, _ = m.Update(rateSongMsg{
+		trackID:   "c1",
+		catalogID: "c1",
+		title:     "Rich Flex",
+		track:     collab,
+		rating:    provider.RatingNone,
+		prev:      provider.RatingDisliked,
 	})
-	for _, qt := range m.queueTracks[1:] {
-		if qt.Artist == "Annoying Band" {
-			t.Errorf("disliked artist slipped into upcoming queue: %+v", qt)
-		}
+	if m.discovery.skipped["c1"] {
+		t.Error("undoing dislike did not clear skipped entry")
+	}
+	if discovery.IsDislikedArtist("Drake", m.discovery.dislikedArtists) ||
+		discovery.IsDislikedArtist("21 Savage", m.discovery.dislikedArtists) {
+		t.Errorf("undoing dislike did not clear dislikedArtists: %v", m.discovery.dislikedArtists)
+	}
+
+	// Disliking an untagged "Unknown Artist" local file must NOT purge other Unknown Artist files.
+	unk1 := provider.Track{ID: "local:1", Title: "Demo 1", Artist: "Unknown Artist"}
+	unk2 := provider.Track{ID: "local:2", Title: "Demo 2", Artist: "Unknown Artist"}
+	m.playerState.Track = &unk1
+	m.queueTracks = []provider.Track{unk1, unk2}
+	m.queueIDs = []string{"local:1", "local:2"}
+	m.discovery.refilling = true
+	_, _ = m.Update(rateSongMsg{
+		trackID: "local:1",
+		title:   "Demo 1",
+		track:   unk1,
+		rating:  provider.RatingDisliked,
+		prev:    provider.RatingNone,
+	})
+	if !m.discovery.skipped["local:1"] {
+		t.Error("disliked untagged track itself should be skipped")
+	}
+	if len(m.queueTracks) != 2 {
+		t.Fatalf("disliking Unknown Artist purged unrelated untagged file: %+v", m.queueTracks)
+	}
+	if len(m.discovery.dislikedArtists) != 0 {
+		t.Errorf("Unknown Artist should not populate dislikedArtists: %v", m.discovery.dislikedArtists)
+	}
+}
+
+func TestDiscoveryV2_DislikeWithDriftRevertsSeedBeforeRefill(t *testing.T) {
+	mp := newMockPlayer()
+	m := newModel(mp)
+	origin := provider.Track{ID: "s1", Title: "Origin Song", Artist: "Origin Artist"}
+	drifted := provider.Track{ID: "s2", Title: "Bad Song", Artist: "Bad Artist"}
+
+	m.playerState.Track = &origin
+	m.queueTracks = []provider.Track{origin, drifted}
+	m.queueIDs = []string{"s1", "s2"}
+	_ = m.startDiscovery(true, 4)
+	m.discovery.refilling = false
+	m.discovery.drift = true
+
+	// Playback advances to drifted track -> seed drifts onto it.
+	_, _ = m.Update(playerStateMsg(player.State{Track: &drifted, Playing: true}))
+	if m.discovery.seed == nil || m.discovery.seed.ID != "s2" {
+		t.Fatalf("expected seed to drift to s2, got %+v", m.discovery.seed)
+	}
+	m.discovery.refilling = false
+
+	// User dislikes the currently playing drifted track: seed MUST revert to origin before refill.
+	_, _ = m.Update(rateSongMsg{
+		trackID: "s2",
+		title:   "Bad Song",
+		track:   drifted,
+		rating:  provider.RatingDisliked,
+		prev:    provider.RatingNone,
+	})
+	if m.discovery.seed == nil || m.discovery.seed.ID != "s1" {
+		t.Fatalf("seed after disliking drifted track = %+v, want reverted to origin s1", m.discovery.seed)
 	}
 }
 
@@ -202,7 +380,7 @@ func TestDiscoveryV2_AdaptiveDriftLoveAndCommands(t *testing.T) {
 		t.Fatal(":discover drift should toggle drift off")
 	}
 
-	// ':discover refresh' bumps generation and refreshes upcoming queue.
+	// ':discover refresh' bumps generation, keeps queue intact until arrival, then replaces.
 	genBefore := m.discovery.generation
 	m.playerState.Track = &seed
 	m.queueTracks = []provider.Track{seed, next, loved}
@@ -211,8 +389,48 @@ func TestDiscoveryV2_AdaptiveDriftLoveAndCommands(t *testing.T) {
 	if cmd == nil || m.discovery.generation <= genBefore {
 		t.Fatalf(":discover refresh should bump generation and return refill cmd (gen %d -> %d)", genBefore, m.discovery.generation)
 	}
-	if len(m.queueTracks) != 1 {
-		t.Fatalf(":discover refresh should drop upcoming tracks, got %+v", m.queueTracks)
+	if len(m.queueTracks) != 3 || !m.discovery.pendingDrop {
+		t.Fatalf(":discover refresh should defer drop until results arrive, got len=%d pendingDrop=%v", len(m.queueTracks), m.discovery.pendingDrop)
+	}
+	_, _ = m.Update(vibeResultMsg{
+		discovery:    true,
+		discoveryGen: m.discovery.generation,
+		tracks:       []provider.Track{{ID: "fresh", Title: "Fresh", Artist: "Fresh Artist"}},
+	})
+	if len(m.queueTracks) != 2 || m.queueTracks[1].ID != "fresh" {
+		t.Fatalf("queueTracks after refresh arrival = %+v, want [s1, fresh]", m.queueTracks)
+	}
+}
+
+func TestDiscoveryV2_RadioKeepsPart2DistinctAndLastfmConfigToggle(t *testing.T) {
+	// Radio refills must not collapse "Song (Part 1)" and "Song (Part 2)".
+	mp := newMockPlayer()
+	m := newModel(mp)
+	m.radio.enabled = true
+	m.radio.refilling = true
+	m.queueTracks = []provider.Track{{ID: "p1", Title: "Shine On (Part 1)", Artist: "Pink Floyd"}}
+	m.queueIDs = []string{"p1"}
+
+	_, _ = m.Update(vibeResultMsg{
+		radio:  true,
+		tracks: []provider.Track{{ID: "p2", Title: "Shine On (Part 2)", Artist: "Pink Floyd"}},
+	})
+	if len(m.queueTracks) != 2 || m.queueTracks[1].ID != "p2" {
+		t.Fatalf("radio dropped Part 2 as duplicate: %+v", m.queueTracks)
+	}
+
+	// discovery_lastfm: false disables Last.fm similarity even when an API key is embedded.
+	off := false
+	cfg := &config.Config{LastfmAPIKey: "embedded-key", DiscoveryLastfm: &off}
+	mOff := New(cfg, &mockProvider{}, newMockPlayer(), Options{})
+	if mOff.discoveryLastfmClient() != nil {
+		t.Fatal("discoveryLastfmClient() should return nil when discovery_lastfm is false")
+	}
+
+	cfgOn := &config.Config{LastfmAPIKey: "embedded-key"}
+	mOn := New(cfgOn, &mockProvider{}, newMockPlayer(), Options{})
+	if mOn.discoveryLastfmClient() == nil {
+		t.Fatal("discoveryLastfmClient() should return client by default when API key is configured")
 	}
 }
 

@@ -34,31 +34,159 @@ func NormalizeArtist(s string) string {
 	return normalizeToken(s)
 }
 
-// NormalizeBaseTitle strips common edition/remaster/feat suffixes and
-// canonicalizes a track title so duplicate versions (e.g. "Song" vs
-// "Song (Remastered 2019)") deduplicate cleanly.
-func NormalizeBaseTitle(s string) string {
-	lower := strings.ToLower(s)
-	for _, pair := range [][2]byte{{'(', ')'}, {'[', ']'}} {
-		for {
-			open := strings.IndexByte(lower, pair[0])
-			if open < 0 {
-				break
+// IsPlaceholderArtist reports whether an artist credit is a generic untagged
+// placeholder (such as "Unknown Artist" or "Various Artists") that must not be
+// added to session-wide artist bans.
+func IsPlaceholderArtist(s string) bool {
+	switch NormalizeArtist(s) {
+	case "", "unknown artist", "unknown", "various artists", "various", "va", "n a", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+var collabSeparators = []string{
+	" feat. ", " ft. ", " featuring ",
+	" & ", " x ", " × ", ", ", " / ", " with ",
+}
+
+// SplitArtists breaks a collaboration credit (e.g. "Drake & 21 Savage",
+// "Daft Punk feat. Pharrell Williams") into normalized non-placeholder artist
+// keys, including both the full credit and each collaborator.
+func SplitArtists(credit string) []string {
+	full := NormalizeArtist(credit)
+	if IsPlaceholderArtist(full) {
+		return nil
+	}
+	parts := []string{strings.ToLower(strings.TrimSpace(credit))}
+	for _, sep := range collabSeparators {
+		next := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if strings.Contains(p, sep) {
+				next = append(next, strings.Split(p, sep)...)
+			} else {
+				next = append(next, p)
 			}
-			closeIdx := strings.IndexByte(lower[open:], pair[1])
-			if closeIdx < 0 {
-				lower = lower[:open]
-				break
-			}
-			lower = lower[:open] + " " + lower[open+closeIdx+1:]
+		}
+		parts = next
+	}
+
+	seen := map[string]bool{full: true}
+	out := []string{full}
+	for _, p := range parts {
+		norm := NormalizeArtist(p)
+		if norm == "" || IsPlaceholderArtist(norm) || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+// IsDislikedArtist reports whether any artist in credit is present in disliked.
+func IsDislikedArtist(credit string, disliked map[string]bool) bool {
+	if len(disliked) == 0 {
+		return false
+	}
+	for _, key := range SplitArtists(credit) {
+		if disliked[key] {
+			return true
 		}
 	}
-	for _, sep := range []string{" - ", " feat.", " ft.", " featuring "} {
+	return false
+}
+
+var editionSuffixMarkers = []string{
+	"remaster",
+	"reissue",
+	"deluxe",
+	"expanded",
+	"anniversary",
+	"bonus track",
+	"bonus edition",
+	"special edition",
+	"super deluxe",
+	"radio edit",
+	"single edit",
+	"single version",
+	"album version",
+	"explicit",
+	"clean version",
+	"mono",
+	"stereo",
+	"feat.",
+	"feat ",
+	"ft.",
+	"ft ",
+	"featuring ",
+	"with ",
+}
+
+func isEditionOrCreditSuffix(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, m := range editionSuffixMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeBaseTitle strips only known edition/remaster/feat suffixes and
+// canonicalizes a track title so duplicate versions (e.g. "Song" vs
+// "Song (Remastered 2019)") deduplicate cleanly while preserving meaningful
+// titles such as "Song (Part 1)" vs "Song (Part 2)", symphony movements
+// ("Symphony No. 5 - I. Allegro"), "[untitled]", and "(Interlude)".
+func NormalizeBaseTitle(s string) string {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	for _, pair := range [][2]byte{{'(', ')'}, {'[', ']'}} {
+		var b strings.Builder
+		i := 0
+		for i < len(lower) {
+			open := strings.IndexByte(lower[i:], pair[0])
+			if open < 0 {
+				b.WriteString(lower[i:])
+				break
+			}
+			open += i
+			closeRel := strings.IndexByte(lower[open+1:], pair[1])
+			if closeRel < 0 {
+				b.WriteString(lower[i:])
+				break
+			}
+			closeIdx := open + 1 + closeRel
+			inner := lower[open+1 : closeIdx]
+			b.WriteString(lower[i:open])
+			if !isEditionOrCreditSuffix(inner) {
+				b.WriteString(lower[open : closeIdx+1])
+			} else {
+				b.WriteByte(' ')
+			}
+			i = closeIdx + 1
+		}
+		lower = b.String()
+	}
+	// Strip trailing " - <edition>" only when the suffix is a known edition marker.
+	if idx := strings.LastIndex(lower, " - "); idx > 0 {
+		if isEditionOrCreditSuffix(lower[idx+3:]) {
+			lower = lower[:idx]
+		}
+	}
+	for _, sep := range []string{" feat.", " feat ", " ft.", " ft ", " featuring "} {
 		if idx := strings.Index(lower, sep); idx > 0 {
 			lower = lower[:idx]
 		}
 	}
-	return normalizeToken(lower)
+	norm := normalizeToken(lower)
+	if norm == "" {
+		return normalizeToken(s)
+	}
+	return norm
 }
 
 // TrackKey returns a normalized dedup key combining artist and base title.
@@ -188,23 +316,31 @@ func BestCatalogMatch(wantArtist, wantTitle string, seed provider.Track, candida
 		gotArtist := NormalizeArtist(c.Artist)
 		gotTitle := NormalizeBaseTitle(c.Title)
 
-		score := 0
+		titleScore := 0
 		switch {
 		case gotTitle == normTitle:
-			score += 60
+			titleScore = 60
 		case strings.Contains(gotTitle, normTitle) || strings.Contains(normTitle, gotTitle):
-			score += 35
+			titleScore = 35
 		}
 
+		artistScore := 0
 		switch {
 		case gotArtist == normArtist:
-			score += 40
+			artistScore = 40
 		case SameArtist(wantArtist, c.Artist):
-			score += 30
+			artistScore = 30
 		case strings.Contains(gotArtist, normArtist) || strings.Contains(normArtist, gotArtist):
-			score += 20
+			artistScore = 20
 		}
 
+		// Require both title and artist evidence so an exact title by a
+		// completely different artist (e.g. "Adele, Hello" vs "Lionel Richie,
+		// Hello") is never accepted.
+		if titleScore == 0 || artistScore == 0 {
+			continue
+		}
+		score := titleScore + artistScore
 		if score > bestScore {
 			bestScore = score
 			bestIdx = i

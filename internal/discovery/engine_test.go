@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simone-vibes/vibez/internal/lastfm"
 	"github.com/simone-vibes/vibez/internal/provider"
@@ -497,6 +498,16 @@ func TestFilterHelpers(t *testing.T) {
 	if got := NormalizeBaseTitle("Get Lucky [feat. Pharrell Williams] - Radio Edit"); got != "get lucky" {
 		t.Errorf("NormalizeBaseTitle = %q, want %q", got, "get lucky")
 	}
+	// Meaningful parentheticals, symphony movements, and bracket-only titles must stay distinct.
+	if p1, p2 := NormalizeBaseTitle("Song (Part 1)"), NormalizeBaseTitle("Song (Part 2)"); p1 == p2 {
+		t.Errorf("Part 1 and Part 2 collapsed together: %q", p1)
+	}
+	if m1, m2 := NormalizeBaseTitle("Symphony No. 5 - I. Allegro"), NormalizeBaseTitle("Symphony No. 5 - II. Andante"); m1 == m2 {
+		t.Errorf("symphony movements collapsed together: %q", m1)
+	}
+	if u, inter := NormalizeBaseTitle("[untitled]"), NormalizeBaseTitle("(Interlude)"); u == "" || inter == "" || u == inter {
+		t.Errorf("bracket-only titles collapsed or emptied: untitled=%q interlude=%q", u, inter)
+	}
 
 	seed := provider.Track{Artist: "Daft Punk", Title: "Get Lucky"}
 	if !IsUnwantedCover(seed, provider.Track{Artist: "Party Karaoke", Title: "Get Lucky"}) {
@@ -507,5 +518,98 @@ func TestFilterHelpers(t *testing.T) {
 	}
 	if IsUnwantedCover(provider.Track{Artist: "Karaoke Stars", Title: "Song"}, provider.Track{Artist: "Karaoke Band", Title: "Other"}) {
 		t.Error("seed containing karaoke should not reject karaoke candidates")
+	}
+}
+
+func TestSplitArtistsAndPlaceholders(t *testing.T) {
+	parts := SplitArtists("Drake & 21 Savage")
+	disliked := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		disliked[p] = true
+	}
+	if !IsDislikedArtist("Drake", disliked) {
+		t.Errorf("expected Drake to match dislike of 'Drake & 21 Savage', parts=%v", parts)
+	}
+	if !IsDislikedArtist("21 Savage", disliked) {
+		t.Errorf("expected 21 Savage to match dislike of 'Drake & 21 Savage', parts=%v", parts)
+	}
+	if !IsDislikedArtist("Drake feat. Rihanna", disliked) {
+		t.Errorf("expected Drake feat. Rihanna to match dislike of 'Drake & 21 Savage'")
+	}
+	if IsDislikedArtist("Kendrick Lamar", disliked) {
+		t.Errorf("Kendrick Lamar should not match Drake & 21 Savage ban")
+	}
+
+	for _, placeholder := range []string{"Unknown Artist", "unknown", "Various Artists", ""} {
+		if got := SplitArtists(placeholder); len(got) != 0 {
+			t.Errorf("SplitArtists(%q) = %v, want empty (placeholder must not ban unrelated files)", placeholder, got)
+		}
+	}
+}
+
+func TestBestCatalogMatch_RequiresArtistAndTitle(t *testing.T) {
+	seed := provider.Track{Artist: "Seed", Title: "Song"}
+	// Exact title by a completely different artist must be rejected (#316 review #7).
+	got := BestCatalogMatch("Adele", "Hello", seed, []provider.Track{
+		{ID: "wrong", Artist: "Lionel Richie", Title: "Hello"},
+	})
+	if got != nil {
+		t.Fatalf("BestCatalogMatch(Adele, Hello) matched wrong artist: %+v", got)
+	}
+
+	got = BestCatalogMatch("Adele", "Hello", seed, []provider.Track{
+		{ID: "wrong", Artist: "Lionel Richie", Title: "Hello"},
+		{ID: "right", Artist: "Adele", Title: "Hello (Album Version)"},
+	})
+	if got == nil || got.ID != "right" {
+		t.Fatalf("BestCatalogMatch(Adele, Hello) = %+v, want right", got)
+	}
+}
+
+type hangingLastfm struct{}
+
+func (h *hangingLastfm) GetSimilarTracks(ctx context.Context, _, _ string, _ int) ([]lastfm.SimilarTrack, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (h *hangingLastfm) GetSimilarArtists(ctx context.Context, _ string, _ int) ([]lastfm.SimilarArtist, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (h *hangingLastfm) GetTrackTopTags(ctx context.Context, _, _ string, _ int) ([]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (h *hangingLastfm) GetTagTopTracks(ctx context.Context, _ string, _ int) ([]lastfm.SimilarTrack, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRecommend_HangingLastfmDoesNotStarveFallback(t *testing.T) {
+	prov := &stubCatalogProvider{
+		name: "Apple Music",
+		searchTracks: map[string][]provider.Track{
+			"radiohead": {{ID: "fb1", Title: "Fallback Track", Artist: "Radiohead"}},
+			"daft punk": {{ID: "fb2", Title: "Fallback Electronic", Artist: "Daft Punk"}},
+		},
+	}
+
+	// Short parent context with a hanging Last.fm client: subTimeout must cut
+	// Last.fm early so the fallback search still runs with live context (#316 review #8).
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+
+	res, err := Recommend(ctx, Request{
+		Seed:       provider.Track{ID: "seed", Title: "Origin", Artist: "Daft Punk", Genres: []string{"Electronic"}},
+		Similarity: 0.70,
+		Limit:      1,
+		Provider:   prov,
+		Lastfm:     &hangingLastfm{},
+	})
+	if err != nil {
+		t.Fatalf("Recommend with hanging Last.fm failed: %v", err)
+	}
+	if len(res.Tracks) == 0 {
+		t.Fatal("expected fallback track after hanging Last.fm timed out")
 	}
 }
