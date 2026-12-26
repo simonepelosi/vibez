@@ -74,6 +74,7 @@ type playlistRequestKind int
 const (
 	playlistRequestNone playlistRequestKind = iota
 	playlistRequestTracks
+	playlistRequestPlay
 )
 
 type playlistTracksMsg struct {
@@ -145,11 +146,13 @@ func NewLibrary(prov provider.Provider) *LibraryModel {
 	return m
 }
 
-func (m *LibraryModel) Init() tea.Cmd   { return m.spinner.Tick }
-func (m *LibraryModel) Width() int      { return m.width }
-func (m *LibraryModel) Height() int     { return m.height }
-func (m *LibraryModel) DrillErr() error { return m.drillErr }
-func (m *LibraryModel) LoadErr() error  { return m.loadErr }
+func (m *LibraryModel) Init() tea.Cmd      { return m.spinner.Tick }
+func (m *LibraryModel) Width() int         { return m.width }
+func (m *LibraryModel) Height() int        { return m.height }
+func (m *LibraryModel) DrillErr() error    { return m.drillErr }
+func (m *LibraryModel) LoadErr() error     { return m.loadErr }
+func (m *LibraryModel) InTracksPane() bool { return m.pane == paneTracks }
+func (m *LibraryModel) CanPlayAll() bool   { return m.pane != paneSections }
 
 func (m *LibraryModel) ResetTopLevel() {
 	m.invalidateLibraryRequest()
@@ -187,6 +190,7 @@ func (m *LibraryModel) Back() bool {
 		return false
 	case paneItems:
 		m.invalidateLibraryRequest()
+		m.invalidatePlaylistRequest()
 		m.pane = paneSections
 		m.showSections()
 		return true
@@ -262,10 +266,13 @@ func (m *LibraryModel) loadPlaylists() tea.Cmd {
 }
 
 func (m *LibraryModel) loadPlaylistTracks(pl provider.Playlist) tea.Cmd {
+	return m.loadPlaylistTracksFor(pl, playlistRequestTracks)
+}
+
+func (m *LibraryModel) loadPlaylistTracksFor(pl provider.Playlist, kind playlistRequestKind) tea.Cmd {
 	m.drillRequestGeneration++
-	m.drillRequestKind = playlistRequestTracks
+	m.drillRequestKind = kind
 	generation := m.drillRequestGeneration
-	kind := m.drillRequestKind
 
 	m.drillLoading = true
 	prov := m.provider
@@ -277,7 +284,6 @@ func (m *LibraryModel) loadPlaylistTracks(pl provider.Playlist) tea.Cmd {
 		defer cancel()
 		tracks, err := prov.GetPlaylistTracks(ctx, pl.ID)
 		return playlistTracksMsg{playlist: pl, generation: generation, kind: kind, tracks: tracks, err: err}
-
 	}
 }
 
@@ -315,16 +321,39 @@ func (m *LibraryModel) Update(msg tea.Msg) (*LibraryModel, tea.Cmd) {
 		}
 		return m, nil
 	case playlistTracksMsg:
-		if m.pane != paneTracks || m.drillPlaylist.ID != msg.playlist.ID || m.drillRequestGeneration != msg.generation || m.drillRequestKind != msg.kind || msg.kind != playlistRequestTracks {
-
+		if m.drillPlaylist.ID != msg.playlist.ID || m.drillRequestGeneration != msg.generation || m.drillRequestKind != msg.kind {
 			return m, nil
 		}
-		m.drillLoading = false
-		m.drillErr = msg.err
-		if msg.err == nil {
-			m.showPlaylistTrackPane(msg.playlist.Name, msg.tracks, paneItems)
+		switch msg.kind {
+		case playlistRequestTracks:
+			if m.pane != paneTracks {
+				return m, nil
+			}
+			m.drillLoading = false
+			m.drillErr = msg.err
+			if msg.err == nil {
+				m.showPlaylistTrackPane(msg.playlist.Name, msg.tracks, paneItems)
+			}
+			return m, nil
+		case playlistRequestPlay:
+			if m.pane != paneItems {
+				return m, nil
+			}
+			m.drillLoading = false
+			m.drillRequestKind = playlistRequestNone
+			m.drillPlaylist = provider.Playlist{}
+			if msg.err != nil {
+				m.drillErr = msg.err
+				return m, nil
+			}
+			if len(msg.tracks) == 0 {
+				m.drillErr = errors.New("no playable tracks found")
+				return m, nil
+			}
+			return m, playTracksCmd(msg.tracks, 0, true, provider.Container{Kind: "playlist", ID: msg.playlist.ID})
+		default:
+			return m, nil
 		}
-		return m, nil
 	case spinner.TickMsg:
 		if m.loading || m.drillLoading {
 			var cmd tea.Cmd
@@ -361,6 +390,8 @@ func (m *LibraryModel) handleKey(msg tea.KeyPressMsg) (*LibraryModel, tea.Cmd) {
 			return m, nil
 		case "enter":
 			return m.openSelectedItem()
+		case "P":
+			return m.playSelectedItem()
 		case "tab":
 			return m.queueSelectedItem(false)
 		case "shift+tab":
@@ -373,6 +404,8 @@ func (m *LibraryModel) handleKey(msg tea.KeyPressMsg) (*LibraryModel, tea.Cmd) {
 			return m, nil
 		case "enter":
 			return m, m.playTracksFromSelection()
+		case "P":
+			return m, m.playAllDrillTracks()
 		case "tab":
 			return m, m.queueTracksFromSelection(false)
 		case "shift+tab":
@@ -394,6 +427,7 @@ func (m *LibraryModel) updateActiveList(msg tea.Msg) (*LibraryModel, tea.Cmd) {
 
 func (m *LibraryModel) openSelectedSection() (*LibraryModel, tea.Cmd) {
 	m.invalidateLibraryRequest()
+	m.invalidatePlaylistRequest()
 	switch m.selectedSection {
 	case sectionSongs, sectionAlbums, sectionArtists:
 		if !m.tracksLoaded || m.libraryTracksExpired(time.Now()) {
@@ -498,6 +532,22 @@ func (m *LibraryModel) queueSelectedItem(playNext bool) (*LibraryModel, tea.Cmd)
 	}
 }
 
+func (m *LibraryModel) playSelectedItem() (*LibraryModel, tea.Cmd) {
+	switch item := m.list.SelectedItem().(type) {
+	case albumItem:
+		return m, playTracksCmd(item.group.tracks, 0, true, provider.Container{})
+	case artistItem:
+		return m, playTracksCmd(item.group.tracks, 0, true, provider.Container{})
+	case playlistItem:
+		pl := provider.Playlist(item)
+		m.drillPlaylist = pl
+		m.drillErr = nil
+		return m, tea.Batch(m.spinner.Tick, m.loadPlaylistTracksFor(pl, playlistRequestPlay))
+	default:
+		return m, nil
+	}
+}
+
 func (m *LibraryModel) playTracksFromSelection() tea.Cmd {
 	if selected := m.drillList.SelectedItem(); selected == nil {
 		return nil
@@ -506,16 +556,38 @@ func (m *LibraryModel) playTracksFromSelection() tea.Cmd {
 	if idx < 0 || idx >= len(m.drillTracks) {
 		return nil
 	}
-	allTracks := m.drillTracks[idx:]
-	ids := make([]string, len(allTracks))
-	for i, t := range allTracks {
+	return playTracksCmd(m.drillTracks, idx, false, m.drillContainer())
+}
+
+func (m *LibraryModel) playAllDrillTracks() tea.Cmd {
+	if m.drillLoading || len(m.drillTracks) == 0 {
+		return nil
+	}
+	return playTracksCmd(m.drillTracks, 0, true, m.drillContainer())
+}
+
+func playTracksCmd(tracks []provider.Track, startIdx int, fromTop bool, container provider.Container) tea.Cmd {
+	if len(tracks) == 0 {
+		return nil
+	}
+	if startIdx < 0 || startIdx >= len(tracks) {
+		startIdx = 0
+	}
+	queued := slices.Clone(tracks)
+	ids := make([]string, len(queued))
+	for i, t := range queued {
 		ids[i] = PlaybackID(t)
 	}
-	first := allTracks[0]
-	tracks := append([]provider.Track{}, allTracks...)
-	container := m.drillContainer()
+	first := queued[startIdx]
 	return func() tea.Msg {
-		return PlayTracksMsg{IDs: ids, Tracks: tracks, Track: &first, FromTop: idx == 0, Container: container}
+		return PlayTracksMsg{
+			IDs:       ids,
+			Tracks:    queued,
+			Track:     &first,
+			StartIdx:  startIdx,
+			FromTop:   fromTop,
+			Container: container,
+		}
 	}
 }
 
@@ -653,7 +725,7 @@ func (m *LibraryModel) renderDrillView() string {
 	if m.drillTitle == "" {
 		name = styles.SidebarActive.Render("Tracks")
 	}
-	hint := styles.QueueItemMuted.Render("  b/esc back · enter play · tab queue · shift+tab next")
+	hint := styles.QueueItemMuted.Render("  b/esc back · enter play · P play all · tab queue · shift+tab next")
 	header := name + hint + "\n" + lipgloss.NewStyle().Foreground(styles.ColorMuted).Render(strings.Repeat("─", max(1, m.width)))
 	if m.drillLoading {
 		return header + "\n\n  " + m.spinner.View() + " Loading tracks…"
@@ -672,7 +744,14 @@ func (m *LibraryModel) renderHeader() string {
 	if m.pane == paneSections {
 		return ""
 	}
-	return styles.TabActive.Render(sectionTitle(m.selectedSection)) + "\n" + lipgloss.NewStyle().Foreground(styles.ColorMuted).Render(strings.Repeat("─", max(1, m.width)))
+	title := styles.TabActive.Render(sectionTitle(m.selectedSection))
+	var hint string
+	if m.drillLoading && m.drillRequestKind == playlistRequestPlay {
+		hint = "  " + m.spinner.View() + " " + styles.QueueItemMuted.Render("Loading "+provider.Clean(m.drillPlaylist.Name)+"…")
+	} else {
+		hint = styles.QueueItemMuted.Render("  b/esc back · enter open · P play · tab queue · shift+tab next")
+	}
+	return title + hint + "\n" + lipgloss.NewStyle().Foreground(styles.ColorMuted).Render(strings.Repeat("─", max(1, m.width)))
 }
 
 func (m *LibraryModel) loadingText() string {

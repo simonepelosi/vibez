@@ -538,18 +538,19 @@ type hybridStatus struct {
 }
 
 type statusCacheKey struct {
-	valid            bool
-	w                int
-	mode             viewMode
-	searchCtx        string
-	cmdBuf           string
-	debugView        bool
-	vibeFocused      bool
-	activePanel      int
-	discoveryEnabled bool
-	vibePicker       bool
-	radioEnabled     bool
-	themeGen         uint64
+	valid             bool
+	w                 int
+	mode              viewMode
+	searchCtx         string
+	cmdBuf            string
+	debugView         bool
+	vibeFocused       bool
+	activePanel       int
+	libraryCanPlayAll bool
+	discoveryEnabled  bool
+	vibePicker        bool
+	radioEnabled      bool
+	themeGen          uint64
 }
 
 func New(cfg *config.Config, prov provider.Provider, plyr player.Player, opts Options) *Model {
@@ -1605,9 +1606,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, msg.IDs, msg.Container) })
 
 	case views.PlayTracksMsg:
-		if msg.FromTop && msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) {
-			msg.Tracks, msg.IDs = m.shuffleFirst(msg.Tracks, msg.IDs)
-			if len(msg.Tracks) > 0 {
+		if msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) && len(msg.Tracks) > 0 {
+			switch {
+			case msg.FromTop:
+				msg.Tracks, msg.IDs = m.shuffleFirst(msg.Tracks, msg.IDs)
+				first := msg.Tracks[0]
+				msg.Track = &first
+			case msg.StartIdx > 0 && msg.StartIdx < len(msg.Tracks):
+				if m.playerState.ShuffleMode {
+					msg.Tracks = moveToFront(msg.Tracks, msg.StartIdx)
+					msg.IDs = moveToFront(msg.IDs, msg.StartIdx)
+				} else {
+					msg.Tracks = msg.Tracks[msg.StartIdx:]
+					msg.IDs = msg.IDs[msg.StartIdx:]
+				}
 				first := msg.Tracks[0]
 				msg.Track = &first
 			}
@@ -1834,6 +1846,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated, libCmd := m.library.m.Update(msg)
 		if err := updated.DrillErr(); err != nil && prevDrillErr == nil {
 			m.appendLog("[library] playlist tracks error: " + err.Error())
+			if !updated.InTracksPane() {
+				m.errMsg = fmt.Sprintf("library: %s", provider.Clean(err.Error()))
+				m.errExpiry = time.Now().Add(4 * time.Second)
+			}
 		}
 		if err := updated.LoadErr(); err != nil && prevLoadErr == nil {
 			m.appendLog("[library] load error: " + err.Error())
@@ -4895,19 +4911,22 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 		searchCtx, searchKind, searchEsc, searchMulti, searchArtist = m.searchFooterContext()
 	}
 
+	libraryCanPlayAll := m.activePanel >= 0 && m.panels[m.activePanel] == m.library && m.library.m.CanPlayAll()
+
 	key := statusCacheKey{
-		valid:            true,
-		w:                w,
-		mode:             m.mode,
-		searchCtx:        searchCtx,
-		cmdBuf:           m.cmdBuf,
-		debugView:        m.debugView,
-		vibeFocused:      vibeFocused,
-		activePanel:      m.activePanel,
-		discoveryEnabled: m.discovery.enabled,
-		vibePicker:       vibePicker,
-		radioEnabled:     m.radio.enabled,
-		themeGen:         styles.ThemeGen(),
+		valid:             true,
+		w:                 w,
+		mode:              m.mode,
+		searchCtx:         searchCtx,
+		cmdBuf:            m.cmdBuf,
+		debugView:         m.debugView,
+		vibeFocused:       vibeFocused,
+		activePanel:       m.activePanel,
+		libraryCanPlayAll: libraryCanPlayAll,
+		discoveryEnabled:  m.discovery.enabled,
+		vibePicker:        vibePicker,
+		radioEnabled:      m.radio.enabled,
+		themeGen:          styles.ThemeGen(),
 	}
 	if m.statusBarKey == key {
 		return m.statusBarCached[:len(m.statusBarCached):len(m.statusBarCached)],
@@ -4973,10 +4992,15 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 		case m.activePanel >= 0 && m.panels[m.activePanel] == m.library:
 			parts = []string{
 				accent.Render("Enter") + muted.Render(" browse/play"),
-				accent.Render("Tab") + muted.Render(" queue"),
-				accent.Render("Shift+Tab") + muted.Render(" next"),
-				accent.Render("esc") + muted.Render(" back/close"),
 			}
+			if libraryCanPlayAll {
+				parts = append(parts, accent.Render("P")+muted.Render(" play all"))
+			}
+			parts = append(parts,
+				accent.Render("Tab")+muted.Render(" queue"),
+				accent.Render("Shift+Tab")+muted.Render(" next"),
+				accent.Render("esc")+muted.Render(" back/close"),
+			)
 		case m.activePanel >= 0 && m.panels[m.activePanel] == m.lyricsP:
 			parts = []string{
 				accent.Render("Enter") + muted.Render(" seek"),
