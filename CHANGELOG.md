@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.1] — 2026-12-26
+
+### Fixed
+- **Selecting Track 1 in a Library playlist under shuffle played a random song instead (#319, closes #318)** — pressing `Enter` on any track inside a Library playlist, album, artist, or Songs list now always starts playback on that explicitly chosen track (`FromTop: false`), keeping earlier tracks in the shuffled queue when selecting Track `N` with shuffle enabled while preserving sequential playback from Track `N` onwards with shuffle off (thanks to `@jbilac` for reporting and `@ianswope` for review).
+
+### Added
+- **Direct whole-collection playback (`P`) in Library (#319)** — press `P` on any Library playlist, album, or artist (or inside a track list) to play the entire collection as a unit, preserving the random-first-track behavior under shuffle from #299 while scoping the `P play all` status-bar hint away from the top-level section picker.
+
 ## [2.5.0] — 2026-12-22
 
 ### Added
