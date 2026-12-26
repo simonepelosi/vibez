@@ -152,6 +152,7 @@ func (m *LibraryModel) Height() int        { return m.height }
 func (m *LibraryModel) DrillErr() error    { return m.drillErr }
 func (m *LibraryModel) LoadErr() error     { return m.loadErr }
 func (m *LibraryModel) InTracksPane() bool { return m.pane == paneTracks }
+func (m *LibraryModel) CanPlayAll() bool   { return m.pane != paneSections }
 
 func (m *LibraryModel) ResetTopLevel() {
 	m.invalidateLibraryRequest()
@@ -349,7 +350,7 @@ func (m *LibraryModel) Update(msg tea.Msg) (*LibraryModel, tea.Cmd) {
 				m.drillErr = errors.New("no playable tracks found")
 				return m, nil
 			}
-			return m, playTracksCmd(msg.tracks, true, provider.Container{Kind: "playlist", ID: msg.playlist.ID})
+			return m, playTracksCmd(msg.tracks, 0, true, provider.Container{Kind: "playlist", ID: msg.playlist.ID})
 		default:
 			return m, nil
 		}
@@ -534,9 +535,9 @@ func (m *LibraryModel) queueSelectedItem(playNext bool) (*LibraryModel, tea.Cmd)
 func (m *LibraryModel) playSelectedItem() (*LibraryModel, tea.Cmd) {
 	switch item := m.list.SelectedItem().(type) {
 	case albumItem:
-		return m, playTracksCmd(item.group.tracks, true, provider.Container{})
+		return m, playTracksCmd(item.group.tracks, 0, true, provider.Container{})
 	case artistItem:
-		return m, playTracksCmd(item.group.tracks, true, provider.Container{})
+		return m, playTracksCmd(item.group.tracks, 0, true, provider.Container{})
 	case playlistItem:
 		pl := provider.Playlist(item)
 		m.drillPlaylist = pl
@@ -555,31 +556,35 @@ func (m *LibraryModel) playTracksFromSelection() tea.Cmd {
 	if idx < 0 || idx >= len(m.drillTracks) {
 		return nil
 	}
-	return playTracksCmd(m.drillTracks[idx:], false, m.drillContainer())
+	return playTracksCmd(m.drillTracks, idx, false, m.drillContainer())
 }
 
 func (m *LibraryModel) playAllDrillTracks() tea.Cmd {
 	if m.drillLoading || len(m.drillTracks) == 0 {
 		return nil
 	}
-	return playTracksCmd(m.drillTracks, true, m.drillContainer())
+	return playTracksCmd(m.drillTracks, 0, true, m.drillContainer())
 }
 
-func playTracksCmd(tracks []provider.Track, fromTop bool, container provider.Container) tea.Cmd {
+func playTracksCmd(tracks []provider.Track, startIdx int, fromTop bool, container provider.Container) tea.Cmd {
 	if len(tracks) == 0 {
 		return nil
+	}
+	if startIdx < 0 || startIdx >= len(tracks) {
+		startIdx = 0
 	}
 	queued := slices.Clone(tracks)
 	ids := make([]string, len(queued))
 	for i, t := range queued {
 		ids[i] = PlaybackID(t)
 	}
-	first := queued[0]
+	first := queued[startIdx]
 	return func() tea.Msg {
 		return PlayTracksMsg{
 			IDs:       ids,
 			Tracks:    queued,
 			Track:     &first,
+			StartIdx:  startIdx,
 			FromTop:   fromTop,
 			Container: container,
 		}

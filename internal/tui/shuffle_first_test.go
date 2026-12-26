@@ -311,3 +311,104 @@ func TestLibrary_PlayPlaylistKey_ErrorSurfacesStatusMessage(t *testing.T) {
 		t.Fatalf("SetQueue called on error: %v", mp.setQueueIDs)
 	}
 }
+
+func TestLibrary_EnterNonFirstTrack_ShuffleQueuesWholePlaylist(t *testing.T) {
+	tracks, _ := fourTracks()
+	prov := &playlistMockProvider{
+		playlists:      []provider.Playlist{{ID: "p.fav", Name: "Favourite Songs", TrackCount: len(tracks)}},
+		playlistTracks: map[string][]provider.Track{"p.fav": tracks},
+	}
+
+	t.Run("shuffle on keeps earlier tracks behind selection", func(t *testing.T) {
+		mp := newMockPlayer()
+		m := openLibraryPlaylistsModel(prov, mp)
+		m.playerState.ShuffleMode = true
+
+		// Open playlist and move to Track 3 ("c").
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainModelCmd(m, cmd, 3)
+		for range 2 {
+			_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		}
+
+		_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainModelCmd(m, cmd, 4)
+
+		if !slices.Equal(mp.setQueueIDs, []string{"c", "a", "b", "d"}) {
+			t.Fatalf("SetQueue(%v), want [c a b d]", mp.setQueueIDs)
+		}
+		if m.playerState.Track == nil || m.playerState.Track.ID != "c" {
+			t.Fatalf("now playing = %v, want track c", m.playerState.Track)
+		}
+		if m.playerState.Track == &m.queueTracks[0] {
+			t.Fatal("now-playing track aliases queueTracks[0]")
+		}
+	})
+
+	t.Run("shuffle off plays sequentially from selection", func(t *testing.T) {
+		mp := newMockPlayer()
+		m := openLibraryPlaylistsModel(prov, mp)
+		m.playerState.ShuffleMode = false
+
+		// Open playlist and move to Track 3 ("c").
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainModelCmd(m, cmd, 3)
+		for range 2 {
+			_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		}
+
+		_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainModelCmd(m, cmd, 4)
+
+		if !slices.Equal(mp.setQueueIDs, []string{"c", "d"}) {
+			t.Fatalf("SetQueue(%v), want [c d]", mp.setQueueIDs)
+		}
+		if m.playerState.Track == nil || m.playerState.Track.ID != "c" {
+			t.Fatalf("now playing = %v, want track c", m.playerState.Track)
+		}
+	})
+}
+
+func TestLibrary_StatusBarHidesPlayAllOnTopLevelSections(t *testing.T) {
+	tracks, _ := fourTracks()
+	prov := &playlistMockProvider{
+		playlists:      []provider.Playlist{{ID: "p.fav", Name: "Favourite Songs", TrackCount: len(tracks)}},
+		playlistTracks: map[string][]provider.Track{"p.fav": tracks},
+	}
+	m := New(testCfg(), prov, newMockPlayer(), Options{})
+	m.introStep = introDone
+	m.width = 120
+	m.height = 30
+	m.library.SetSize(116, 20)
+
+	// Open Library top-level section list: P does nothing here, so hide "play all".
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	drainModelCmd(m, cmd, 2)
+	if joined := strings.Join(m.statusLines(120), "\n"); strings.Contains(joined, "play all") {
+		t.Fatalf("top-level Library status bar should not show 'play all': %q", joined)
+	}
+
+	// Open Playlists (paneItems): "play all" should appear.
+	for range 3 {
+		_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainModelCmd(m, cmd, 3)
+	if joined := strings.Join(m.statusLines(120), "\n"); !strings.Contains(joined, "play all") {
+		t.Fatalf("Playlists status bar missing 'play all': %q", joined)
+	}
+
+	// Open Favourite Songs (paneTracks): "play all" should remain visible.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainModelCmd(m, cmd, 3)
+	if joined := strings.Join(m.statusLines(120), "\n"); !strings.Contains(joined, "play all") {
+		t.Fatalf("Track pane status bar missing 'play all': %q", joined)
+	}
+
+	// Back twice to top-level sections: cache must update and hide "play all".
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if joined := strings.Join(m.statusLines(120), "\n"); strings.Contains(joined, "play all") {
+		t.Fatalf("top-level Library status bar after Back still shows 'play all': %q", joined)
+	}
+}

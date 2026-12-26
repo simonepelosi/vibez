@@ -307,9 +307,29 @@ func TestLibrary_TrackPane_PlayAllAndSelectTrack(t *testing.T) {
 	// Move cursor to track 2.
 	lib, _ = lib.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 
-	// Enter plays from track 2 with FromTop=false.
+	// Enter carries all tracks with StartIdx=1 and FromTop=false so the model
+	// can shuffle earlier tracks behind track 2 when shuffle is on, or play
+	// from track 2 onwards when shuffle is off.
 	_, enterCmd := lib.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	assertPlayTracksMsg(t, enterCmd, []string{"i.2", "i.3"}, tracks[1:])
+	if enterCmd == nil {
+		t.Fatal("expected play command")
+	}
+	enterMsg, ok := enterCmd().(PlayTracksMsg)
+	if !ok {
+		t.Fatalf("enterCmd returned %T, want PlayTracksMsg", enterCmd())
+	}
+	if enterMsg.FromTop {
+		t.Fatal("FromTop = true, want false for explicit track selection")
+	}
+	if enterMsg.StartIdx != 1 {
+		t.Fatalf("StartIdx = %d, want 1", enterMsg.StartIdx)
+	}
+	if strings.Join(enterMsg.IDs, ",") != "i.1,i.2,i.3" {
+		t.Fatalf("IDs = %#v, want all tracks [i.1 i.2 i.3]", enterMsg.IDs)
+	}
+	if enterMsg.Track == nil || enterMsg.Track.ID != "i.2" {
+		t.Fatalf("Track = %#v, want i.2", enterMsg.Track)
+	}
 
 	// P plays the entire playlist with FromTop=true regardless of cursor position.
 	_, playAllCmd := lib.Update(tea.KeyPressMsg{Code: 'P', Text: "P"})
@@ -359,6 +379,9 @@ func assertPlayTracksMsg(t *testing.T, cmd tea.Cmd, ids []string, tracks []provi
 	}
 	if msg.FromTop {
 		t.Fatal("FromTop = true, want false for explicit track selection")
+	}
+	if msg.StartIdx != 0 {
+		t.Fatalf("StartIdx = %d, want 0", msg.StartIdx)
 	}
 	if strings.Join(msg.IDs, ",") != strings.Join(ids, ",") {
 		t.Fatalf("IDs = %#v, want %#v", msg.IDs, ids)
