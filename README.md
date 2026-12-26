@@ -340,7 +340,8 @@ Search retains your last query, result list, scroll offset, and open artist view
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` (or list navigation) | Browse sections, playlists, albums, artists, or tracks |
-| `enter` | Open selected container or play track |
+| `enter` | Open selected container or play from selected track |
+| `P` | Play entire selected playlist, album, artist, or track list (starts on a random track with shuffle on) |
 | `tab` | Queue selected item/track (or advance section tabs) |
 | `shift+tab` | Play next |
 | `esc` / `backspace` / `b` | Go back a level / close panel |

@@ -13,6 +13,7 @@ type mockProvider struct {
 	libraryTracks      []provider.Track
 	playlists          []provider.Playlist
 	playlistTracks     map[string][]provider.Track
+	playlistTrackErr   error
 	libraryTrackCalls  int
 	libraryTrackCtx    context.Context
 	playlistCalls      int
@@ -48,6 +49,9 @@ func (m *mockProvider) GetLibraryPlaylists(ctx context.Context) ([]provider.Play
 func (m *mockProvider) GetPlaylistTracks(ctx context.Context, id string) ([]provider.Track, error) {
 	m.playlistTrackCalls++
 	m.playlistTrackCtx = ctx
+	if m.playlistTrackErr != nil {
+		return nil, m.playlistTrackErr
+	}
 	if m.playlistTracks == nil {
 		return nil, nil
 	}

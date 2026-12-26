@@ -24,8 +24,8 @@ type PlayTracksMsg struct {
 	Track      *provider.Track  // first track, for instant UI update (may be nil)
 	PlaylistID string           // non-empty → use SetPlaylist
 	StartIdx   int              // start position within the playlist
-	// FromTop marks a whole collection started from its first track. With
-	// shuffle on, the TUI picks a random first track instead.
+	// FromTop marks a whole collection played as a unit rather than an explicit
+	// track selection. With shuffle on, the TUI picks a random first track instead.
 	FromTop bool
 	// Container is the album or playlist the tracks came from, if known.
 	Container provider.Container

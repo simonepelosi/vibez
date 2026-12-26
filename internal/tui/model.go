@@ -1834,6 +1834,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated, libCmd := m.library.m.Update(msg)
 		if err := updated.DrillErr(); err != nil && prevDrillErr == nil {
 			m.appendLog("[library] playlist tracks error: " + err.Error())
+			if !updated.InTracksPane() {
+				m.errMsg = fmt.Sprintf("library: %s", provider.Clean(err.Error()))
+				m.errExpiry = time.Now().Add(4 * time.Second)
+			}
 		}
 		if err := updated.LoadErr(); err != nil && prevLoadErr == nil {
 			m.appendLog("[library] load error: " + err.Error())
@@ -4973,6 +4977,7 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 		case m.activePanel >= 0 && m.panels[m.activePanel] == m.library:
 			parts = []string{
 				accent.Render("Enter") + muted.Render(" browse/play"),
+				accent.Render("P") + muted.Render(" play all"),
 				accent.Render("Tab") + muted.Render(" queue"),
 				accent.Render("Shift+Tab") + muted.Render(" next"),
 				accent.Render("esc") + muted.Render(" back/close"),
