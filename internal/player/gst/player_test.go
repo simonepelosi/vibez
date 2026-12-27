@@ -581,3 +581,27 @@ func TestNetworkPluginsDisabledAtInit(t *testing.T) {
 		}
 	}
 }
+
+// A seek sent straight after PlayURI arrives before the file is open. It must
+// still land, or a resumed local file starts from the beginning.
+func TestSeekRightAfterPlayURI(t *testing.T) {
+	t.Setenv("VIBEZ_NULL_AUDIO", "1")
+	path := filepath.Join(t.TempDir(), "silence.wav")
+	if err := os.WriteFile(path, pcmWAV(16, 8000, 30*8000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Destroy()
+	p.PlayURI("file://" + path)
+	p.Seek(20 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
+	for p.Position() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pos := p.Position(); pos < 19*time.Second {
+		t.Errorf("position = %v, want about 20s", pos)
+	}
+}
