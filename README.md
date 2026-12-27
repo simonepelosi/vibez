@@ -392,6 +392,7 @@ Press `:` anywhere to open the command bar. Use `↑`/`↓` (`ctrl+p`/`ctrl+n`) 
 | Command | Description |
 |---------|-------------|
 | `:save <name>` (or `:save-playlist <name>`) | Save the current queue as an Apple Music playlist |
+| `:restore` | Bring back the queue from your last session, paused where you left it (Apple Music mode) |
 | `:discover <n>\|auto\|drift\|refresh` | Queue *n* discovered songs once, auto-discover with lookahead, toggle adaptive seed drift, or refresh upcoming discovered tracks |
 | `:vol <0-100>` | Set playback volume (e.g. `:vol 80`) |
 | `:vol +n` / `:vol -n` | Adjust volume by ±*n*% (or `:vol` to display current level) |

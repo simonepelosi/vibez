@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1545,6 +1546,16 @@ func (p *Player) Seek(position time.Duration) error {
 		position = min(position, p.state.Track.Duration)
 	}
 	position = max(position, 0)
+	if streamURL == "" && !p.state.Loading && p.state.Track != nil && p.resumeTrackID == p.state.Track.ID {
+		// Nothing is loaded yet, so move the point Play will resume from.
+		p.resumePos = position
+		p.seekOffset = position
+		p.state.Position = position
+		s := p.state
+		p.mu.Unlock()
+		p.bcast.Send(s)
+		return nil
+	}
 	p.mu.Unlock()
 
 	if streamID == "" || streamURL == "" || streamer == nil {
@@ -1947,6 +1958,58 @@ func (p *Player) ClearQueue() error {
 	s := p.state
 	p.mu.Unlock()
 	p.signalPoll()
+	p.bcast.Send(s)
+	return nil
+}
+
+// QueueSnapshot returns the queue and the place reached in it. A queue that
+// played to the end is returned at its start, which is where Play resumes it.
+func (p *Player) QueueSnapshot() player.QueueSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	q := player.QueueSnapshot{
+		Tracks:      slices.Clone(p.queue),
+		RepeatMode:  p.state.RepeatMode,
+		ShuffleMode: p.state.ShuffleMode,
+	}
+	if !p.ended {
+		q.Index = p.idx
+		q.Position = p.state.Position
+	}
+	return q
+}
+
+// RestoreQueue replaces the queue and leaves it paused at the saved position,
+// for Play to load from there.
+func (p *Player) RestoreQueue(q player.QueueSnapshot) error {
+	if len(q.Tracks) == 0 {
+		return nil
+	}
+	if err := p.ClearQueue(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.queue = slices.Clone(q.Tracks)
+	if q.Index >= 0 && q.Index < len(p.queue) {
+		p.idx = q.Index
+	}
+	t := p.queue[p.idx]
+	pos := max(q.Position, 0)
+	p.resumeTrackID = t.ID
+	p.resumePos = pos
+	p.seekOffset = pos
+	p.streamErr = ""
+	p.state.Track = &t
+	p.state.Position = pos
+	p.state.Error = ""
+	p.state.RepeatMode = q.RepeatMode
+	p.state.ShuffleMode = q.ShuffleMode
+	s := p.state
+	p.mu.Unlock()
 	p.bcast.Send(s)
 	return nil
 }

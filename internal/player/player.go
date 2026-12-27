@@ -95,3 +95,22 @@ type NextQueuer interface {
 	// PlayNext inserts the given track IDs straight after the current track.
 	PlayNext(ids []string) error
 }
+
+// QueueSnapshot is a queue and the place reached in it.
+type QueueSnapshot struct {
+	Tracks      []provider.Track
+	Index       int
+	Position    time.Duration
+	RepeatMode  int
+	ShuffleMode bool
+}
+
+// QueueRestorer is implemented by players whose queue can be saved when vibez
+// closes and brought back later (#321).
+type QueueRestorer interface {
+	// QueueSnapshot returns the current queue. It still works after Close.
+	QueueSnapshot() QueueSnapshot
+	// RestoreQueue replaces the queue and leaves it paused at the saved
+	// position. Nothing is streamed until Play.
+	RestoreQueue(q QueueSnapshot) error
+}

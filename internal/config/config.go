@@ -577,6 +577,20 @@ func ConfigPath(override string) (string, error) {
 	return filepath.Join(home, ".config", "vibez", "config.json"), nil
 }
 
+// SessionsDir returns the directory saved sessions are kept in: next to the
+// config file in use, or "" when the config was not loaded from or saved to one.
+func (c *Config) SessionsDir() string {
+	if c == nil {
+		return ""
+	}
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if c.path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.path), "sessions")
+}
+
 func Load(override string) (*Config, error) {
 	path, err := ConfigPath(override)
 	if err != nil {
