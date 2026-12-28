@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1545,6 +1546,16 @@ func (p *Player) Seek(position time.Duration) error {
 		position = min(position, p.state.Track.Duration)
 	}
 	position = max(position, 0)
+	if streamURL == "" && !p.state.Loading && p.state.Track != nil && p.resumeTrackID == p.state.Track.ID {
+		// Nothing is loaded yet, so move the point Play will resume from.
+		p.resumePos = position
+		p.seekOffset = position
+		p.state.Position = position
+		s := p.state
+		p.mu.Unlock()
+		p.bcast.Send(s)
+		return nil
+	}
 	p.mu.Unlock()
 
 	if streamID == "" || streamURL == "" || streamer == nil {
@@ -1921,6 +1932,16 @@ func (p *Player) ClearQueue() error {
 		p.mu.Unlock()
 		return nil
 	}
+	p.clearQueueLocked()
+	s := p.state
+	p.mu.Unlock()
+	p.signalPoll()
+	p.bcast.Send(s)
+	return nil
+}
+
+// clearQueueLocked empties the queue, cancels any load and stops the sink.
+func (p *Player) clearQueueLocked() {
 	p.playGen++
 	if p.playCtx != nil {
 		p.playCtx()
@@ -1944,6 +1965,65 @@ func (p *Player) ClearQueue() error {
 	p.state.Loading = false
 	p.state.Position = 0
 	p.withSink(func(sk audioSink) { sk.Stop() })
+}
+
+// QueueSnapshot returns the queue and the place reached in it. A queue that
+// played to the end is returned at its start, which is where Play resumes it.
+func (p *Player) QueueSnapshot() player.QueueSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	q := player.QueueSnapshot{
+		Tracks:      slices.Clone(p.queue),
+		RepeatMode:  p.state.RepeatMode,
+		ShuffleMode: p.state.ShuffleMode,
+	}
+	if !p.ended {
+		q.Index = p.idx
+		q.Position = p.state.Position
+	}
+	return q
+}
+
+// RestoreQueue replaces the queue and leaves it paused at the saved position,
+// for Play to load from there.
+func (p *Player) RestoreQueue(q player.QueueSnapshot) error {
+	if len(q.Tracks) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	if p.state.Track != nil {
+		// Subscribers never see an empty state in between, so this is what tells
+		// them the old play ended when the restored track is the same one.
+		p.state.PlayID++
+	}
+	p.clearQueueLocked()
+	p.queue = slices.Clone(q.Tracks)
+	if q.Index >= 0 && q.Index < len(p.queue) {
+		p.idx = q.Index
+	}
+	t := p.queue[p.idx]
+	pos := max(q.Position, 0)
+	if t.Duration > 0 {
+		pos = min(pos, t.Duration)
+	}
+	p.resumeTrackID = t.ID
+	p.resumePos = pos
+	p.seekOffset = pos
+	p.streamErr = ""
+	p.state.Track = &t
+	p.state.Position = pos
+	p.state.Error = ""
+	switch q.RepeatMode {
+	case player.RepeatModeOne, player.RepeatModeAll:
+		p.state.RepeatMode = q.RepeatMode
+	default:
+		p.state.RepeatMode = player.RepeatModeOff
+	}
+	p.state.ShuffleMode = q.ShuffleMode
 	s := p.state
 	p.mu.Unlock()
 	p.signalPoll()

@@ -1093,8 +1093,11 @@ static void vibez_gst_pause(GstElement* p) { gst_element_set_state(p, GST_STATE_
 static void vibez_gst_stop(GstElement* p)  { gst_element_set_state(p, GST_STATE_NULL);    }
 
 static void vibez_gst_seek(GstElement* p, gint64 pos_ns) {
-    gst_element_seek_simple(p, GST_FORMAT_TIME,
-        (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), pos_ns);
+    const GstSeekFlags flags = (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT);
+    if (gst_element_seek_simple(p, GST_FORMAT_TIME, flags, pos_ns)) return;
+    // A pipeline that is still opening its file refuses to seek. Wait for it.
+    gst_element_get_state(p, NULL, NULL, GST_SECOND);
+    gst_element_seek_simple(p, GST_FORMAT_TIME, flags, pos_ns);
 }
 
 static void vibez_gst_set_volume(GstElement* p, gdouble v) {

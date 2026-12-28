@@ -1702,7 +1702,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.queue.SetTracks(m.queueTracks)
 		if len(tracks) == 0 {
 			m.queueMiniOffset = 0
+			m.forgetSavedQueue()
 		}
+
+	case savedQueueMsg:
+		cmds = append(cmds, m.restoreSavedQueue(msg))
 
 	case memTickMsg:
 		m.memStats = msg.stats
@@ -2128,6 +2132,7 @@ type cmdEntry struct {
 var allCommands = []cmdEntry{
 	{"save", "save <name>", "Save queue as a playlist in Apple Music"},
 	{"seek", "seek <seconds>", "Jump to a position in the current song"},
+	{"restore", "restore", "Bring back the queue from your last session, paused"},
 	{"discover", "discover <n>|auto|drift|refresh", "Queue n songs, auto-discover, toggle adaptive drift, or refresh upcoming"},
 	{"vibe", "vibe [backend] [model]", "Select or inspect the Vibe AI backend (auto, apple-fm, ollama, lmstudio, llamacpp, omp, claude, gemini, gemini-acp, codex, codex-acp, copilot, opencode, opencode-acp, llm, keyword)"},
 	{"vol", "vol <0-100|+n|-n>", "Set, raise, or lower volume (e.g. vol 80, vol +10, vol -5)"},
@@ -2306,6 +2311,9 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 	case cmd == "mute":
 		return m.toggleMute()
 
+	case cmd == "restore":
+		return m.loadSavedQueue()
+
 	case cmd == "login" || cmd == "auth":
 		if m.onReauth != nil {
 			m.errMsg = "✓ Opening browser for Apple Music login…"
@@ -2326,6 +2334,7 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 				return nil
 			}
 		}
+		m.removeSavedQueue()
 		if m.onLogout != nil {
 			m.onLogout()
 		}
@@ -3653,6 +3662,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			}
 		case "c":
 			m.appendLog("[queue] cleared")
+			m.forgetSavedQueue()
 			m.queueTracks = nil
 			m.queueIDs = nil
 			m.queue.SetTracks(nil)

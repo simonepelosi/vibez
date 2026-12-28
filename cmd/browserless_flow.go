@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -581,7 +582,15 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		})
 	}()
 
-	_, err := prog.Run()
+	stopHangup := quitOnHangup(prog)
+	defer stopHangup()
+	final, err := prog.Run()
+	// Save first: a closing terminal leaves little time for the rest.
+	if m, ok := final.(*tui.Model); ok {
+		if saveErr := m.SaveQueue(); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "saving queue: %v\n", saveErr)
+		}
+	}
 	cancelScan()
 	hybridState.closeAndWait()
 	if stopRPC != nil {
