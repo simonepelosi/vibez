@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1] — 2026-12-28
+
+### Fixed
+- **Clearing the queue and quitting immediately could re-save the old queue (#326)** — `SaveQueue` now skips writing when the TUI's queue is already empty, preventing a fast `c` + `ctrl+c` (or IPC clear + quit) from closing the player before its asynchronous `ClearQueue` runs and persisting the cleared queue back to disk (thanks to `@ianswope`).
+
 ## [2.6.0] — 2026-12-28
 
 ### Added
