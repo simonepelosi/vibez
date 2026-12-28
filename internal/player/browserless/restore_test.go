@@ -106,6 +106,39 @@ func TestRestoreQueueClampsBadIndex(t *testing.T) {
 	}
 }
 
+func TestRestoreQueueNormalizesBadState(t *testing.T) {
+	q := savedQueue()
+	q.Position = time.Hour
+	q.RepeatMode = 7
+	p := &Player{sink: noopSink{}}
+	_ = p.RestoreQueue(q)
+	if s, _ := p.GetState(); s.Position != 3*time.Minute || s.RepeatMode != player.RepeatModeOff {
+		t.Errorf("position %v, repeat %d, want 3m0s and off", s.Position, s.RepeatMode)
+	}
+}
+
+func TestRestoreQueueReplacesActivePlayInOneUpdate(t *testing.T) {
+	cancelled := false
+	q := savedQueue()
+	cur := q.Tracks[1]
+	p := &Player{sink: noopSink{}, queue: q.Tracks[1:2], playCtx: func() { cancelled = true }}
+	p.state = player.State{Track: &cur, Playing: true, Loading: true, PlayID: 4}
+	t.Cleanup(func() { _ = p.Close() })
+	ch := p.Subscribe()
+	_ = p.RestoreQueue(q)
+	select {
+	case s := <-ch:
+		if s.Track == nil || s.Track.ID != "2" || s.PlayID != 5 || s.Playing || s.Loading {
+			t.Errorf("first update = %+v, want track 2 paused as play 5", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no update")
+	}
+	if !cancelled {
+		t.Error("the load in progress was not cancelled")
+	}
+}
+
 func TestQueueSnapshotOfFinishedQueueStartsOver(t *testing.T) {
 	p := &Player{sink: noopSink{}, queue: savedQueue().Tracks, idx: 2, ended: true}
 	if q := p.QueueSnapshot(); q.Index != 0 || q.Position != 0 || len(q.Tracks) != 3 {

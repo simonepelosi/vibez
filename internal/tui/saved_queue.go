@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -44,6 +45,11 @@ func (m *Model) SaveQueue() error {
 
 // loadSavedQueue handles :restore.
 func (m *Model) loadSavedQueue() tea.Cmd {
+	if m.loggedOut {
+		m.errMsg = "logged out of Apple Music (use :login to reconnect)"
+		m.errExpiry = time.Now().Add(4 * time.Second)
+		return nil
+	}
 	if m.player == nil {
 		m.errMsg = "the audio engine is still starting"
 		m.errExpiry = time.Now().Add(3 * time.Second)
@@ -80,7 +86,8 @@ func (m *Model) restoreSavedQueue(msg savedQueueMsg) tea.Cmd {
 	m.stopDiscovery(true)
 	m.stopRadio()
 	q := msg.queue
-	m.queueTracks = q.Tracks
+	// The player reads q.Tracks in the background, so edits here need a copy.
+	m.queueTracks = slices.Clone(q.Tracks)
 	m.queueIDs = make([]string, len(q.Tracks))
 	for i, t := range q.Tracks {
 		m.queueIDs[i] = views.PlaybackID(t)

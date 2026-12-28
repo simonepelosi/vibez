@@ -68,7 +68,12 @@ func TestRestoreCommand(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("no restore command")
 	}
+	// Editing the queue before the player has copied it must not reach the player.
+	m.queueTracks[0].ID = "edited"
 	cmd()
+	if p.restored != nil && p.restored.Tracks[0].ID != "1" {
+		t.Error("the TUI and the player share the restored tracks")
+	}
 	if p.restored == nil || len(p.restored.Tracks) != 2 || p.restored.Index != 1 || p.restored.Position != time.Minute {
 		t.Fatalf("player got %+v", p.restored)
 	}
@@ -103,6 +108,10 @@ func TestRestoreIgnoredAfterLogout(t *testing.T) {
 	_ = m.executeCommand("logout")
 	if cmd := m.restoreSavedQueue(msg); cmd != nil || len(m.queueTracks) != 0 {
 		t.Error("queue restored after logout")
+	}
+	m.errMsg = ""
+	if cmd := m.executeCommand("restore"); cmd != nil || m.errMsg == "" {
+		t.Errorf("restore while logged out: cmd %v, message %q", cmd != nil, m.errMsg)
 	}
 }
 
