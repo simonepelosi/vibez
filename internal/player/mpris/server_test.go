@@ -314,6 +314,29 @@ func TestServer_UpdateDoesNotStarveUnderContinuousTicks(t *testing.T) {
 	}
 }
 
+// Ordinary playback moves Position with no status, track or seek change, so the
+// property has to follow without a signal being sent (#323).
+func TestServer_PositionAdvancesDuringPlayback(t *testing.T) {
+	track := &provider.Track{ID: "1", Duration: 3 * time.Minute}
+	srv := &Server{
+		props:       &properties{m: buildPropsSpec(&mockController{})},
+		lastStatus:  "Playing",
+		lastTrackID: string(trackObjectPath(track)),
+	}
+	for _, pos := range []time.Duration{time.Second, 1250 * time.Millisecond, 1500 * time.Millisecond} {
+		srv.pending = &player.State{Playing: true, Track: track, Position: pos}
+		srv.flush()
+		if got := srv.props.get(mprisPlayerIface, "Position"); got != pos.Microseconds() {
+			t.Errorf("Position = %v, want %d", got, pos.Microseconds())
+		}
+	}
+	// There is no bus connection here, so any emitted signal would have failed
+	// and marked the server unavailable.
+	if srv.unavailable {
+		t.Error("ordinary playback progress emitted a signal")
+	}
+}
+
 func TestProperties_ConcurrentSetAndGetRaceFree(t *testing.T) {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {

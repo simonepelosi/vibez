@@ -457,6 +457,11 @@ func (s *Server) flush() {
 	s.lastPos = st.Position
 	s.lastPosAt = now
 
+	// Position is stored on every flush, even when nothing below is announced:
+	// clients poll it, and it moves without a status, track or seek change.
+	posUs := max(st.Position, 0).Microseconds()
+	s.setProperty("Position", posUs)
+
 	if !statusChanged && !trackChanged && !seeked {
 		s.mu.Unlock()
 		return
@@ -467,10 +472,9 @@ func (s *Server) flush() {
 
 	// Per the MPRIS spec, discontinuous position changes are announced via the
 	// Seeked signal (the Position property does not emit PropertiesChanged).
-	// Refresh Position first so a client reading it in response gets the new value.
+	// Position is already refreshed, so a client reading it in response gets the
+	// new value.
 	if seeked {
-		posUs := max(st.Position, 0).Microseconds()
-		s.setProperty("Position", posUs)
 		if err := s.conn.Emit(mprisObjectPath, mprisPlayerIface+".Seeked", posUs); err != nil {
 			if !isMarshalOrFormatErr(err) {
 				s.markUnavailable()
@@ -532,8 +536,6 @@ func (s *Server) flush() {
 	// Position is deliberately absent from the signal. The MPRIS spec marks it
 	// EmitsChangedSignal=false and announces discontinuous jumps with Seeked
 	// instead, which is handled above; a client extrapolates the rest.
-	s.setProperty("Position", max(st.Position, 0).Microseconds())
-
 	s.emitChanged(changed)
 }
 
