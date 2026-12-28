@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] — 2026-12-28
+
+### Added
+- **Session queue persistence & `:restore` command (#322, closes #321)** — saves the active Apple Music queue, current track, playback position, shuffle, and repeat settings to a private `0600` timestamped file under `sessions/` next to `config.json` when vibez exits (including on `SIGTERM` and `SIGHUP` when closing the terminal). Run `:restore` to bring the last session's queue back paused where you left off without starting playback until you press `space`; closing with an empty queue preserves the saved session, while clearing the queue (`c` or IPC) or running `:logout` removes it (thanks to `@ianswope`).
+
+### Fixed
+- **MPRIS `Position` frozen during playback on Linux (#324, closes #323)** — updates the MPRIS `Position` property on every flush instead of only on track, status, or seek changes so clients polling `Position` (such as `playerctl position`) stay in sync without emitting extra D-Bus signals (thanks to `@chechil99` for reporting and `@ianswope` for the fix).
+- **GStreamer local-file resume starting from `0:00` (#322)** — retries an immediate `Seek` after `PlayURI` once the GStreamer pipeline finishes opening the file (up to 1s), ensuring resumed hybrid local files seek cleanly to their saved timestamp on Linux (thanks to `@ianswope`).
+
 ## [2.5.1] — 2026-12-26
 
 ### Fixed
