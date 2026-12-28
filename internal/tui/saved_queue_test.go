@@ -155,15 +155,16 @@ func TestClearingQueueRemovesSavedOne(t *testing.T) {
 	} {
 		p := &restorePlayer{mockPlayer: newMockPlayer(), queue: twoTrackQueue()}
 		m, dir := restoreModel(t, p)
+		m.queueTracks = twoTrackQueue().Tracks
+		m.queueIDs = []string{"1", "i.2"}
 		saveTestQueue(t, dir)
 		clearQueue(m)
 		if saved(dir) {
 			t.Errorf("%s: saved queue still there", name)
 		}
-		if name == "logout" {
-			if _ = m.SaveQueue(); saved(dir) {
-				t.Error("queue saved after logout")
-			}
+		// Quitting before the player has cleared its own queue must not save it.
+		if _ = m.SaveQueue(); saved(dir) {
+			t.Errorf("%s: queue saved again on quit", name)
 		}
 	}
 

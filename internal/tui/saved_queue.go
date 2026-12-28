@@ -25,6 +25,11 @@ func (m *Model) SaveQueue() error {
 	if !ok || m.loggedOut {
 		return nil
 	}
+	// Clearing the queue empties it here first. Quitting right after can close
+	// the player before it catches up, so its copy may still hold the old queue.
+	if len(m.queueTracks) == 0 {
+		return nil
+	}
 	q := r.QueueSnapshot()
 	for i := range q.Tracks {
 		if q.Tracks[i].Title != "" {
