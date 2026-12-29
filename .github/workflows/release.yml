@@ -42,7 +42,80 @@ jobs:
           [ -n "$VIBEZ_TOKEN_URL" ] || { echo "VIBEZ_TOKEN_URL repository variable is not set"; exit 1; }
           [ -n "$VIBEZ_CLIENT_KEY" ] || { echo "VIBEZ_CLIENT_KEY secret is not set"; exit 1; }
 
-      - name: Build darwin archives
+      - name: Check macOS signing and notarization configuration
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          # macOS release binaries must be signed with a Developer ID Application
+          # certificate (Hardened Runtime) and notarized via App Store Connect API (#241).
+          missing=0
+          for var in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PWD APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID APPLE_NOTARY_PRIVATE_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "missing required repository secret: $var" >&2
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: Import Developer ID certificate and configure notary key
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/vibez-build.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/vibez-cert.p12"
+          NOTARY_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          KEYCHAIN_PWD="$(openssl rand -base64 32)"
+          echo "::add-mask::$KEYCHAIN_PWD"
+
+          printf '%s' "$MACOS_CERTIFICATE_P12" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PWD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          # Prepend the ephemeral build keychain without discarding system keychains
+          # (bash 3.2 compatible; avoids word-splitting paths containing spaces).
+          set -- "$KEYCHAIN_PATH"
+          while IFS= read -r kc; do
+            kc="$(printf '%s' "$kc" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [ -n "$kc" ] && set -- "$@" "$kc"
+          done <<EOF
+          $(security list-keychains -d user)
+          EOF
+          security list-keychains -d user -s "$@"
+
+          SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "No 'Developer ID Application' identity found in MACOS_CERTIFICATE_P12" >&2
+            exit 1
+          fi
+
+          # Accept either raw PEM (.p8) or base64-encoded .p8 in APPLE_NOTARY_PRIVATE_KEY.
+          if printf '%s' "$APPLE_NOTARY_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$APPLE_NOTARY_PRIVATE_KEY" > "$NOTARY_KEY_PATH"
+          else
+            printf '%s' "$APPLE_NOTARY_PRIVATE_KEY" | tr -d '[:space:]' | base64 --decode > "$NOTARY_KEY_PATH"
+          fi
+          chmod 600 "$NOTARY_KEY_PATH"
+
+          {
+            echo "MACOS_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "MACOS_SIGN_IDENTITY=$SIGN_IDENTITY"
+            echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH"
+            echo "MACOS_SIGN_REQUIRED=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Build, sign, and notarize darwin archives
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: '~> v2'
@@ -52,9 +125,47 @@ jobs:
           VIBEZ_CLIENT_KEY: ${{ secrets.VIBEZ_CLIENT_KEY }}
           LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
           LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           VIBEZ_SKIP_LINUX: '1'
           VIBEZ_SKIP_WINDOWS: '1'
           GOTOOLCHAIN: local
+
+      - name: Verify signed and notarized darwin archives
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="$(mktemp -d "$RUNNER_TEMP/verify-darwin.XXXXXX")"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          for arch in amd64 arm64; do
+            archive="dist/vibez_darwin_${arch}.tar.gz"
+            [ -s "$archive" ] || { echo "missing $archive" >&2; exit 1; }
+            out="$VERIFY_DIR/$arch"
+            mkdir -p "$out"
+            tar xzf "$archive" -C "$out" vibez
+            bin="$out/vibez"
+            codesign --verify --strict --verbose=2 "$bin"
+            info="$(codesign --display --verbose=4 "$bin" 2>&1)"
+            printf '%s\n' "$info" | grep -q "Authority=Developer ID Application:" || {
+              echo "$archive: missing Developer ID Application authority" >&2
+              exit 1
+            }
+            printf '%s\n' "$info" | grep -q "runtime" || {
+              echo "$archive: missing Hardened Runtime flag" >&2
+              exit 1
+            }
+            # Online notarization check via codesign (spctl --type execute rejects
+            # standalone Mach-O CLI binaries even when properly notarized).
+            ok=0
+            for attempt in 1 2 3; do
+              if codesign --verify --strict --check-notarization -R=notarized --verbose=2 "$bin"; then
+                ok=1
+                break
+              fi
+              echo "codesign notarization check attempt $attempt for $archive failed; retrying in 5s..." >&2
+              sleep 5
+            done
+            [ "$ok" -eq 1 ] || { echo "$archive: failed Apple notarization verification" >&2; exit 1; }
+          done
 
       - name: Upload darwin archives
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -64,6 +175,14 @@ jobs:
           if-no-files-found: error
           # Consumed by the next job; the same bytes ship on the release.
           retention-days: 1
+
+      - name: Clean up macOS signing credentials
+        if: always()
+        run: |
+          if [ -n "${MACOS_KEYCHAIN:-}" ] && [ -f "$MACOS_KEYCHAIN" ]; then
+            security delete-keychain "$MACOS_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/vibez-cert.p12" "$RUNNER_TEMP/notary-key.p8"
 
   release:
     name: release

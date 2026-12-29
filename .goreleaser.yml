@@ -56,6 +56,9 @@ builds:
     env:
       - CGO_ENABLED=1
       - GOTOOLCHAIN=local
+    hooks:
+      post:
+        - sh scripts/sign-notarize-macos.sh "{{ .Path }}"
     goos:
       - darwin
     goarch:
