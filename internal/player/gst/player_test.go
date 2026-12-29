@@ -623,6 +623,11 @@ func TestEmbeddedEQProbe_FlatBypassAndActiveDSP(t *testing.T) {
 	if changed := runEmbeddedEQProbe(nonFinite, 10); changed {
 		t.Fatal("non-finite-only EQ modified PCM samples, expected bypass")
 	}
+
+	// Turning EQ flat and re-enabling later must not leak stale biquad delay state.
+	if peak := runEmbeddedEQFlatResetPeak(); peak != 0 {
+		t.Fatalf("stale biquad state leaked after flat->active transition: peak = %d, want 0", peak)
+	}
 }
 
 func BenchmarkEmbeddedEQProbe_Flat(b *testing.B) {

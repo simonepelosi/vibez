@@ -1104,6 +1104,17 @@ static void vibez_gst_set_eq_band(GstElement* eq, VibezGstState* st, gint idx, g
                 break;
             }
         }
+        if (!any) {
+            // Clear biquad delay lines immediately because the flat-EQ bypass
+            // skips on_filter_buffer, so stale filter state would otherwise
+            // ring when any band is re-enabled later.
+            for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
+                st->eq_bank[b].active = FALSE;
+                st->eq_bank[b].z1[0] = st->eq_bank[b].z1[1] = 0.0;
+                st->eq_bank[b].z2[0] = st->eq_bank[b].z2[1] = 0.0;
+            }
+            st->n_active_bands = 0;
+        }
         g_atomic_int_set(&st->eq_active, any);
         g_mutex_unlock(&st->mu);
     }
@@ -1176,6 +1187,81 @@ static int vibez_gst_run_eq_probe(const double* gains, int num_gains, int iters)
     gst_object_unref(pad);
     vibez_gst_state_free(st);
     return changed;
+}
+
+// vibez_gst_test_eq_flat_reset_peak drives a 60 Hz tone through active EQ,
+// flattens all bands, re-enables EQ, and feeds silence; returns peak abs sample.
+static int vibez_gst_test_eq_flat_reset_peak(void) {
+    vibez_gst_init();
+    VibezGstState* st = vibez_gst_state_new();
+    GstPad* pad = gst_pad_new("sink", GST_PAD_SINK);
+    GstCaps* caps = gst_caps_new_simple("audio/x-raw",
+        "format", G_TYPE_STRING, "S16LE",
+        "rate", G_TYPE_INT, 44100,
+        "channels", G_TYPE_INT, 2,
+        NULL);
+    gst_pad_set_active(pad, TRUE);
+    GstEvent* caps_ev = gst_event_new_caps(caps);
+    GstPadProbeInfo ev_info = {0};
+    ev_info.type = GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM;
+    ev_info.data = caps_ev;
+    on_filter_event(pad, &ev_info, st);
+    gst_pad_store_sticky_event(pad, caps_ev);
+    gst_event_unref(caps_ev);
+    gst_caps_unref(caps);
+
+    // 1. Prime biquad delay lines with a 60 Hz tone and +6 dB on two low bands.
+    vibez_gst_set_eq_band(NULL, st, 0, 6.0);
+    vibez_gst_set_eq_band(NULL, st, 1, 6.0);
+    const size_t frames = 1024;
+    const size_t nbytes = frames * 2 * sizeof(gint16);
+    GstBuffer* tone = gst_buffer_new_allocate(NULL, nbytes, NULL);
+    GstMapInfo map;
+    if (gst_buffer_map(tone, &map, GST_MAP_WRITE)) {
+        gint16* s = (gint16*)map.data;
+        for (size_t f = 0; f < frames; f++) {
+            gint16 v = (gint16)(20000.0 * sin(2.0 * 3.14159265358979323846 * 60.0 * (double)f / 44100.0));
+            s[f * 2] = v;
+            s[f * 2 + 1] = v;
+        }
+        gst_buffer_unmap(tone, &map);
+    }
+    GstPadProbeInfo info = {0};
+    info.type = GST_PAD_PROBE_TYPE_BUFFER;
+    info.data = tone;
+    on_filter_buffer(pad, &info, st);
+    gst_buffer_unref((GstBuffer*)info.data);
+
+    // 2. Flatten EQ, pass a buffer through bypass, then re-enable +6 dB.
+    for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
+        vibez_gst_set_eq_band(NULL, st, b, 0.0);
+    }
+    GstBuffer* silence = gst_buffer_new_allocate(NULL, nbytes, NULL);
+    if (gst_buffer_map(silence, &map, GST_MAP_WRITE)) {
+        memset(map.data, 0, map.size);
+        gst_buffer_unmap(silence, &map);
+    }
+    info.data = silence;
+    on_filter_buffer(pad, &info, st);
+
+    vibez_gst_set_eq_band(NULL, st, 0, 6.0);
+    vibez_gst_set_eq_band(NULL, st, 1, 6.0);
+    on_filter_buffer(pad, &info, st);
+
+    int peak = 0;
+    GstBuffer* out = (GstBuffer*)info.data;
+    if (gst_buffer_map(out, &map, GST_MAP_READ)) {
+        const gint16* s = (const gint16*)map.data;
+        for (size_t i = 0; i < frames * 2; i++) {
+            int a = abs((int)s[i]);
+            if (a > peak) peak = a;
+        }
+        gst_buffer_unmap(out, &map);
+    }
+    gst_buffer_unref(out);
+    gst_object_unref(pad);
+    vibez_gst_state_free(st);
+    return peak;
 }
 
 static void vibez_gst_set_uri(GstElement* p, VibezGstState* st, const char* uri) {
@@ -1393,6 +1479,10 @@ func runEmbeddedEQProbe(gains []float64, iters int) bool {
 		cGains[i] = C.double(gains[i])
 	}
 	return C.vibez_gst_run_eq_probe(&cGains[0], C.int(len(cGains)), C.int(iters)) != 0
+}
+
+func runEmbeddedEQFlatResetPeak() int {
+	return int(C.vibez_gst_test_eq_flat_reset_peak())
 }
 
 func hasElement(name string) bool {
