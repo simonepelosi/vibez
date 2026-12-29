@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simone-vibes/vibez/internal/audioquality"
@@ -98,6 +99,7 @@ type Player struct {
 	autoRecoveredAt    time.Time                // timestamp of last automatic mid-stream recovery
 	nowFn              func() time.Time         // optional clock override for tests
 	equivIDs           sync.Map                 // withdrawn catalog ID -> current one (#297)
+	equivIDCount       atomic.Int32             // approximate entry count capping equivIDs growth
 	ended              bool                     // queue played through to the end
 	shufflePlayed      map[string]bool          // track IDs already played in this shuffle pass
 	shuffleCurID       string                   // track ID last marked played by shuffleNextLocked
@@ -111,6 +113,8 @@ type Player struct {
 	bgWg               sync.WaitGroup
 }
 
+const maxEquivIDCache = 4096
+
 // ResetSessionExpired re-arms OnSessionExpired and drops storefront-specific
 // cached equivalent catalog IDs after a successful re-login.
 func (p *Player) ResetSessionExpired() {
@@ -118,6 +122,23 @@ func (p *Player) ResetSessionExpired() {
 	p.sessionExpiredOnce = sync.Once{}
 	p.mu.Unlock()
 	p.equivIDs.Clear()
+	p.equivIDCount.Store(0)
+}
+
+func (p *Player) storeEquivID(oldID, newID string) {
+	if _, loaded := p.equivIDs.Load(oldID); loaded {
+		p.equivIDs.Store(oldID, newID)
+		return
+	}
+	if p.equivIDCount.Load() >= maxEquivIDCache {
+		p.equivIDs.Clear()
+		p.equivIDCount.Store(0)
+	}
+	if _, loaded := p.equivIDs.LoadOrStore(oldID, newID); !loaded {
+		p.equivIDCount.Add(1)
+	} else {
+		p.equivIDs.Store(oldID, newID)
+	}
 }
 
 // SetLocalMatcher configures a local lossless file matcher for hybrid playback.
@@ -163,7 +184,7 @@ func (p *Player) prepareTrackWith(
 	if altErr != nil {
 		return catalogID, "", 0, altErr
 	}
-	p.equivIDs.Store(catalogID, alt)
+	p.storeEquivID(catalogID, alt)
 	return alt, altURL, altDur, nil
 }
 

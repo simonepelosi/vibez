@@ -235,6 +235,30 @@ func TestPrepareTrackWith_CachesWorkingReplacementAndClearsOnReset(t *testing.T)
 	}
 }
 
+func TestEquivIDCache_BoundedGrowthAndReset(t *testing.T) {
+	p := &Player{}
+	for i := range maxEquivIDCache + 200 {
+		p.storeEquivID(fmt.Sprintf("old-%d", i), fmt.Sprintf("new-%d", i))
+	}
+	var count int
+	p.equivIDs.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count > maxEquivIDCache {
+		t.Fatalf("equivIDs entry count = %d, exceeds cap %d", count, maxEquivIDCache)
+	}
+	latestOld := fmt.Sprintf("old-%d", maxEquivIDCache+199)
+	latestNew := fmt.Sprintf("new-%d", maxEquivIDCache+199)
+	if v, ok := p.equivIDs.Load(latestOld); !ok || v != latestNew {
+		t.Fatalf("latest equivID missing after cap reset: got (%v, %v), want %q", v, ok, latestNew)
+	}
+	p.ResetSessionExpired()
+	if got := p.equivIDCount.Load(); got != 0 {
+		t.Fatalf("equivIDCount after ResetSessionExpired = %d, want 0", got)
+	}
+}
+
 func TestUnavailableStopsAfterOnePass(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

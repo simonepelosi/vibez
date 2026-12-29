@@ -5421,6 +5421,36 @@ func BenchmarkAppendLog_SteadyState(b *testing.B) {
 	}
 }
 
+func TestSessionMaps_BoundedGrowth(t *testing.T) {
+	m := newModel(nil)
+	for i := range maxCachedRatings + 250 {
+		m.setRating(fmt.Sprintf("lib-%d", i), "", provider.RatingLoved)
+	}
+	if len(m.ratings) > maxCachedRatings {
+		t.Fatalf("len(m.ratings) = %d, exceeds cap %d", len(m.ratings), maxCachedRatings)
+	}
+	if got := m.ratings[fmt.Sprintf("lib-%d", maxCachedRatings+249)]; got != provider.RatingLoved {
+		t.Fatalf("latest rating missing after cap reset: got %v", got)
+	}
+
+	for i := range maxSkippedKeys + 250 {
+		markSkippedKey(&m.discovery.skipped, fmt.Sprintf("disc-%d", i))
+		markSkippedKey(&m.radio.skipped, fmt.Sprintf("rad-%d", i))
+	}
+	if len(m.discovery.skipped) > maxSkippedKeys {
+		t.Fatalf("len(m.discovery.skipped) = %d, exceeds cap %d", len(m.discovery.skipped), maxSkippedKeys)
+	}
+	if len(m.radio.skipped) > maxSkippedKeys {
+		t.Fatalf("len(m.radio.skipped) = %d, exceeds cap %d", len(m.radio.skipped), maxSkippedKeys)
+	}
+	if !m.discovery.skipped[fmt.Sprintf("disc-%d", maxSkippedKeys+249)] {
+		t.Fatal("latest discovery skipped key missing after cap reset")
+	}
+	if !m.radio.skipped[fmt.Sprintf("rad-%d", maxSkippedKeys+249)] {
+		t.Fatal("latest radio skipped key missing after cap reset")
+	}
+}
+
 func TestArtworkLRU_ReusesDecodedImageAcrossTracksAndEvictsOldest(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

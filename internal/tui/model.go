@@ -244,6 +244,8 @@ type flushVolumeSaveMsg struct{ gen int }
 const (
 	maxArtworkLRUCache = 8
 	maxCheckedRatings  = 1024
+	maxCachedRatings   = 4096
+	maxSkippedKeys     = 4096
 	volumeSaveDebounce = 400 * time.Millisecond
 )
 
@@ -889,14 +891,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// re-arm discovery so music keeps flowing without interruption.
 			skippedID := s.SkippedID
 			s.SkippedID = ""
-			if m.discovery.skipped == nil {
-				m.discovery.skipped = make(map[string]bool)
-			}
-			m.discovery.skipped[skippedID] = true
-			if m.radio.skipped == nil {
-				m.radio.skipped = make(map[string]bool)
-			}
-			m.radio.skipped[skippedID] = true
+			markSkippedKey(&m.discovery.skipped, skippedID)
+			markSkippedKey(&m.radio.skipped, skippedID)
 			m.purgeSkippedFromQueue()
 			if m.discovery.enabled && !m.discovery.refilling &&
 				m.discovery.retries < discoveryMaxRetries {
@@ -3322,15 +3318,12 @@ func (m *Model) applyDiscoveryRatingFeedback(t provider.Track, rating, prev prov
 		if !m.discovery.enabled {
 			return nil, nil
 		}
-		if m.discovery.skipped == nil {
-			m.discovery.skipped = make(map[string]bool)
-		}
 		trackID := views.PlaybackID(t)
 		if trackID != "" {
-			m.discovery.skipped[trackID] = true
+			markSkippedKey(&m.discovery.skipped, trackID)
 		}
-		m.discovery.skipped[discovery.RawTrackKey(t.Artist, t.Title)] = true
-		m.discovery.skipped[discovery.TrackKey(t.Artist, t.Title)] = true
+		markSkippedKey(&m.discovery.skipped, discovery.RawTrackKey(t.Artist, t.Title))
+		markSkippedKey(&m.discovery.skipped, discovery.TrackKey(t.Artist, t.Title))
 
 		// Remove from lovedSeeds if previously loved.
 		if len(m.discovery.lovedSeeds) > 0 {
@@ -3461,12 +3454,9 @@ func (m *Model) dropQueueAfter(seed *provider.Track) tea.Cmd {
 	// them right back — station results are often the very same tracks
 	// (same album/playlist context as the seed), and the refill's dedup
 	// only checks what's still in the queue.
-	if m.radio.skipped == nil {
-		m.radio.skipped = make(map[string]bool)
-	}
 	for _, t := range m.queueTracks[seedIdx+1:] {
-		m.radio.skipped[views.PlaybackID(t)] = true
-		m.radio.skipped[strings.ToLower(t.Artist+"||"+t.Title)] = true
+		markSkippedKey(&m.radio.skipped, views.PlaybackID(t))
+		markSkippedKey(&m.radio.skipped, strings.ToLower(t.Artist+"||"+t.Title))
 	}
 	m.queueTracks = m.queueTracks[:seedIdx+1]
 	m.queueIDs = m.queueIDs[:seedIdx+1]
@@ -4123,6 +4113,20 @@ func (m *Model) isTrackFavorite(t *provider.Track) bool {
 	return m.trackRating(t) == provider.RatingLoved
 }
 
+// markSkippedKey records key in a session skip map while capping growth at
+// maxSkippedKeys so long-running sessions cannot accumulate unbounded keys.
+func markSkippedKey(skipped *map[string]bool, key string) {
+	if key == "" {
+		return
+	}
+	if *skipped == nil {
+		*skipped = make(map[string]bool)
+	} else if !(*skipped)[key] && len(*skipped) >= maxSkippedKeys {
+		clear(*skipped)
+	}
+	(*skipped)[key] = true
+}
+
 // setRating records r under both the library and catalog IDs (empty IDs are
 // skipped).
 func (m *Model) setRating(trackID, catalogID string, r provider.Rating) {
@@ -4133,6 +4137,11 @@ func (m *Model) setRating(trackID, catalogID string, r provider.Rating) {
 		if r == provider.RatingNone {
 			delete(m.ratings, id)
 		} else {
+			if m.ratings == nil {
+				m.ratings = make(map[string]provider.Rating)
+			} else if _, exists := m.ratings[id]; !exists && len(m.ratings) >= maxCachedRatings {
+				clear(m.ratings)
+			}
 			m.ratings[id] = r
 		}
 	}
