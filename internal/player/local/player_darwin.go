@@ -972,9 +972,6 @@ func (p *Player) MoveInQueue(from, to int) error {
 	if from >= 0 && from < len(p.queue) && to >= 0 && to < len(p.queue) {
 		t := p.queue[from]
 		p.queue = append(p.queue[:from], p.queue[from+1:]...)
-		if from < to {
-			to--
-		}
 		p.queue = append(p.queue[:to], append([]provider.Track{t}, p.queue[to:]...)...)
 		switch {
 		case from == p.idx:

@@ -78,7 +78,7 @@ type Player interface {
 	// RemoveFromQueue removes the track at idx from the queue without
 	// interrupting playback of any other track.
 	RemoveFromQueue(idx int) error
-	// MoveInQueue moves the track at from to position to.
+	// MoveInQueue moves the track at from so that it ends up at index to.
 	MoveInQueue(from, to int) error
 	// ClearQueue empties the queue and stops playback.
 	ClearQueue() error
