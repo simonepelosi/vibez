@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -5381,6 +5382,42 @@ func TestModel_SyncPositionPollRateWithLyricsPanel(t *testing.T) {
 	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	if len(sp.calls) != 2 || sp.calls[1] {
 		t.Fatalf("closing lyrics panel: SetHighFreqPosition calls = %v, want [true false]", sp.calls)
+	}
+}
+
+func TestAppendLog_ReusesBackingArrayWithoutGrowth(t *testing.T) {
+	m := newModel(nil)
+	for i := range 500 {
+		m.appendLog(fmt.Sprintf("init-%d", i))
+	}
+	if len(m.debugLog) != 500 {
+		t.Fatalf("len(debugLog) = %d, want 500", len(m.debugLog))
+	}
+	basePtr := &m.debugLog[0]
+	baseCap := cap(m.debugLog)
+
+	for i := range 2000 {
+		m.appendLog(fmt.Sprintf("extra-%d", i))
+	}
+	if len(m.debugLog) != 500 {
+		t.Fatalf("len(debugLog) after overflow = %d, want 500", len(m.debugLog))
+	}
+	if &m.debugLog[0] != basePtr || cap(m.debugLog) != baseCap {
+		t.Fatalf("debugLog reallocated backing array across steady-state appends (cap %d -> %d)", baseCap, cap(m.debugLog))
+	}
+	if !strings.HasSuffix(m.debugLog[0], "extra-1500") || !strings.HasSuffix(m.debugLog[499], "extra-1999") {
+		t.Fatalf("unexpected ring bounds: first=%q last=%q", m.debugLog[0], m.debugLog[499])
+	}
+}
+
+func BenchmarkAppendLog_SteadyState(b *testing.B) {
+	m := newModel(nil)
+	for range 500 {
+		m.appendLog("[player] warmup entry")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.appendLog("[player] steady-state log entry")
 	}
 }
 
