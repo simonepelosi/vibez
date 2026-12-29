@@ -4096,6 +4096,18 @@ func TestModel_Init_ReturnsCmd(t *testing.T) {
 	}
 }
 
+// An idle player sends no state, so without this the header reads 0% and the
+// first volume step starts from there.
+func TestRestoreAudioSettings_TakesPlayerVolume(t *testing.T) {
+	mp := newMockPlayer()
+	mp.state.Volume = 0.8
+	m := newModel(mp)
+	m.restoreAudioSettings()
+	if m.playerState.Volume != 0.8 {
+		t.Errorf("volume = %v, want the player's 0.8", m.playerState.Volume)
+	}
+}
+
 func TestModel_Init_WithPlayer(t *testing.T) {
 	mp := newMockPlayer()
 	m := newModel(mp)

@@ -413,6 +413,7 @@ type Player struct {
 // New creates a local Player backed by CoreAudio
 func New(_ func(string)) (*Player, error) {
 	p := &Player{
+		state:      player.State{Volume: 1},
 		done:       make(chan struct{}),
 		pollWakeCh: make(chan struct{}, 1),
 		eosCh:      make(chan struct{}, 1),
