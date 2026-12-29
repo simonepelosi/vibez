@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/dhowden/tag"
 	"github.com/simone-vibes/vibez/internal/provider"
@@ -197,7 +198,7 @@ func trackFromFile(path string) (provider.Track, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	m, err := safeReadTags(f)
+	m, flacDur, parsedFLAC, err := safeReadTagsAndDuration(f)
 
 	title := filepath.Base(path)
 	artist := "Unknown Artist"
@@ -221,10 +222,20 @@ func trackFromFile(path string) (provider.Track, error) {
 		}
 		trackNum, _ = m.Track()
 		discNum, _ = m.Disc()
-		isrc = extractISRC(m.Raw())
+		if fm, ok := m.(*flacMetadata); ok {
+			isrc = fm.isrc
+		} else {
+			isrc = extractISRC(m.Raw())
+		}
 	}
 
-	dur, format := readFileInfo(f, path)
+	var dur time.Duration
+	var format string
+	if parsedFLAC && strings.EqualFold(filepath.Ext(path), ".flac") && (err == nil || flacDur > 0) {
+		dur, format = flacDur, "FLAC"
+	} else {
+		dur, format = readFileInfo(f, path)
+	}
 
 	return provider.Track{
 		ID:          fmt.Sprintf("local:%s", path),
@@ -280,7 +291,15 @@ func (b *boundedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 // safeReadTags wraps tag.ReadFrom with panic recovery, bounded read I/O, and
 // pre-flight FLAC/OGG/Vorbis block and picture bounds validation so malformed
 // tags cannot panic or trigger multi-gigabyte allocations inside dhowden/tag.
-func safeReadTags(rs io.ReadSeeker) (m tag.Metadata, err error) {
+func safeReadTags(rs io.ReadSeeker) (tag.Metadata, error) {
+	m, _, _, err := safeReadTagsAndDuration(rs)
+	return m, err
+}
+
+// safeReadTagsAndDuration reads audio metadata and, for native FLAC streams,
+// parses STREAMINFO duration and VORBIS_COMMENT tags in a single pass while
+// skipping embedded PICTURE block payloads.
+func safeReadTagsAndDuration(rs io.ReadSeeker) (m tag.Metadata, flacDur time.Duration, isFLAC bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			m = nil
@@ -290,31 +309,40 @@ func safeReadTags(rs io.ReadSeeker) (m tag.Metadata, err error) {
 
 	fileSize, err := rs.Seek(0, io.SeekEnd)
 	if err != nil || fileSize <= 0 {
-		return nil, errors.New("empty or unseekable audio file")
+		return nil, 0, false, errors.New("empty or unseekable audio file")
 	}
 	if _, err := rs.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	var magic [4]byte
-	if n, _ := io.ReadFull(rs, magic[:]); n == 4 && string(magic[:]) == "OggS" {
+	n, _ := io.ReadFull(rs, magic[:])
+	if n == 4 && string(magic[:]) == "fLaC" {
+		fm, dur, flacErr := readFLACSinglePass(rs, fileSize)
+		if flacErr != nil {
+			return nil, dur, true, flacErr
+		}
+		return fm, dur, true, nil
+	}
+	if n == 4 && string(magic[:]) == "OggS" {
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if err := validateOGGTagsBounds(rs, fileSize); err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 	} else {
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if err := validateFLACTagBounds(rs, fileSize); err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 	}
 	if _, err := rs.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
-	return tag.ReadFrom(&boundedReadSeeker{rs: rs, remaining: maxTagReadBytes})
+	m, err = tag.ReadFrom(&boundedReadSeeker{rs: rs, remaining: maxTagReadBytes})
+	return m, 0, false, err
 }
 
 const maxVorbisComments = 8192
