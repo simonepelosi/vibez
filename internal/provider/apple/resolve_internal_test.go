@@ -806,19 +806,22 @@ func TestLibraryCache_ActiveTTLEvictionAndStringInterning(t *testing.T) {
 		t.Fatalf("got %d tracks, want 2", len(tracks))
 	}
 	// Verify repeated strings share backing storage via interning.
-	if unsafe.StringData(tracks[0].Artist) != unsafe.StringData(tracks[1].Artist) {
+	sameBacking := func(a, b string) bool {
+		return unsafe.StringData(a) == unsafe.StringData(b) //nolint:gosec // G103: test verifies interned string backing pointer identity
+	}
+	if !sameBacking(tracks[0].Artist, tracks[1].Artist) {
 		t.Fatal("expected Artist strings to be interned")
 	}
-	if unsafe.StringData(tracks[0].Album) != unsafe.StringData(tracks[1].Album) {
+	if !sameBacking(tracks[0].Album, tracks[1].Album) {
 		t.Fatal("expected Album strings to be interned")
 	}
-	if unsafe.StringData(tracks[0].ArtworkURL) != unsafe.StringData(tracks[1].ArtworkURL) {
+	if !sameBacking(tracks[0].ArtworkURL, tracks[1].ArtworkURL) {
 		t.Fatal("expected ArtworkURL strings to be interned")
 	}
-	if unsafe.StringData(tracks[0].Genres[0]) != unsafe.StringData(tracks[1].Genres[0]) {
+	if !sameBacking(tracks[0].Genres[0], tracks[1].Genres[0]) {
 		t.Fatal("expected Genre strings to be interned")
 	}
-	if unsafe.StringData(tracks[0].ArtworkPalette.BgColor) != unsafe.StringData(tracks[1].ArtworkPalette.BgColor) {
+	if !sameBacking(tracks[0].ArtworkPalette.BgColor, tracks[1].ArtworkPalette.BgColor) {
 		t.Fatal("expected ArtworkPalette.BgColor strings to be interned")
 	}
 
