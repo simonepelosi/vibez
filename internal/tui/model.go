@@ -5247,11 +5247,16 @@ func truncateStr(s string, maxW int) string {
 // appendLog adds a timestamped entry to the debug log, capped at 500 lines.
 func (m *Model) appendLog(line string) {
 	const maxLines = 500
-	ts := time.Now().Format("15:04:05")
-	m.debugLog = append(m.debugLog, ts+"  "+provider.Clean(line))
-	if len(m.debugLog) > maxLines {
-		m.debugLog = m.debugLog[len(m.debugLog)-maxLines:]
+	entry := time.Now().Format("15:04:05") + "  " + provider.Clean(line)
+	if len(m.debugLog) < maxLines {
+		m.debugLog = append(m.debugLog, entry)
+		return
 	}
+	drop := len(m.debugLog) - maxLines + 1
+	n := copy(m.debugLog, m.debugLog[drop:])
+	clear(m.debugLog[n+1:])
+	m.debugLog = m.debugLog[:maxLines]
+	m.debugLog[maxLines-1] = entry
 }
 
 // debugLogLines renders the debug log as exactly h lines for the split area.
