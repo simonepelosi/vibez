@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-12-29
+
+### Added
+- **Signed and notarized macOS release binaries (#339, closes #241)** — official `darwin/amd64` and `darwin/arm64` release builds are now code-signed with a Developer ID Application certificate, Hardened Runtime (`com.apple.security.cs.disable-library-validation` so Google's Widevine CDM loads cleanly), and notarized with Apple via `xcrun notarytool` before packaging and provenance attestation. Documented `codesign --verify --strict --check-notarization -R=notarized --verbose=2 ./vibez` verification in `README.md` (thanks to `@ianswope` for real-hardware macOS 27.3 verification and catching the `spctl` CLI check).
+
+### Performance
+- **Lower steady-state TUI CPU and allocations (#328, #329, #336)** — throttles `glowTick` from 10 Hz to 1 Hz while the terminal window is unfocused (90% fewer wakeups/renders while keeping side-by-side / second-monitor animations alive and snapping back to 10 Hz on refocus), quantizes hero card & progress-bar cache keys by displayed second and filled cells (-55.7% `View()` ns/op and -68.8% allocs on 250 ms position ticks), and shifts `debugLog` in-place to prevent backing-array churn and stale string retention.
+- **Faster player fan-out, Widevine decryption, and GStreamer EQ (#330, #334, #335)** — deduplicates `Broadcast.Send` per-subscriber slice allocations (-85% allocs/op) with adaptive browserless position polling (`500ms` default, `250ms` while the Lyrics panel is open), reuses a lock-free scratch buffer inside Widevine `Host11Impl::Allocate` (0 per-frame C++ allocs/zero-fills, -40% ns/op on 1 KB AAC frames), and adds a lock-free flat-EQ bypass (`-95.5%` probe CPU), cached audio caps, and compact active-band DSP loop (`-46.6%` with 3 active bands) in GStreamer.
+- **Faster, leaner local FLAC scanning and hybrid matching (#331, #332)** — parses FLAC `STREAMINFO` duration and `VORBIS_COMMENT` metadata in a single forward pass while seeking straight past embedded `PICTURE` payloads (`10×` faster and `348×` less RAM on FLAC files with embedded artwork), and replaces duplicated `provider.Track` maps in `local.Matcher` with compact indexed `[]matchEntry` chains (`-67.9%` index RAM, `-64.5%` ISRC lookup latency).
+- **Lower Apple Music memory footprint & faster cover art loading (#333, #337, #338)** — actively evicts expired Apple library caches via independent per-cache TTL timers, compacts paginated fetches in-place, interns repeated artist/album/artwork/genre strings (`-24.6%` fetch bytes), requests `256×256` artwork directly from Apple's CDN (turning `art.Downsample` into a zero-copy no-op), and caps session-lifetime `ratings`, `skipped`, and `equivIDs` maps at 4,096 entries (thanks to `@ianswope` for reviewing and stress-testing the entire series).
+
 ## [2.6.1] — 2026-12-28
 
 ### Fixed
