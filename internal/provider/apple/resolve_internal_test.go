@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/simone-vibes/vibez/internal/config"
 	"github.com/simone-vibes/vibez/internal/provider"
@@ -734,4 +735,179 @@ func TestAppleProvider_ConcurrentConfigTokenAndStorefrontReads(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestLibraryCache_ActiveTTLEvictionAndStringInterning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/me/library/songs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id": "i.1",
+						"attributes": map[string]any{
+							"name":          "Track 1",
+							"artistName":    "Daft Punk",
+							"albumName":     "Discovery",
+							"genreNames":    []string{"Electronic"},
+							"contentRating": "clean",
+							"audioVariants": []string{"lossless"},
+							"artwork": map[string]any{
+								"url":     "https://is1-ssl.mzstatic.com/image/thumb/cover/{w}x{h}bb.jpg",
+								"bgColor": "112233",
+							},
+						},
+					},
+					{
+						"id": "i.2",
+						"attributes": map[string]any{
+							"name":          "Track 2",
+							"artistName":    "Daft Punk",
+							"albumName":     "Discovery",
+							"genreNames":    []string{"Electronic"},
+							"contentRating": "clean",
+							"audioVariants": []string{"lossless"},
+							"artwork": map[string]any{
+								"url":     "https://is1-ssl.mzstatic.com/image/thumb/cover/{w}x{h}bb.jpg",
+								"bgColor": "112233",
+							},
+						},
+					},
+				},
+				"meta": map[string]any{"total": 2},
+			})
+		case "/me/library/playlists":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "p.1", "attributes": map[string]any{"name": "Chill"}},
+				},
+				"meta": map[string]any{"total": 1},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(&config.Config{
+		AppleDeveloperToken: "dev",
+		AppleUserToken:      "usr",
+		StoreFront:          "us",
+	})
+	p.SetBaseURL(srv.URL)
+	p.cacheTTL = 40 * time.Millisecond
+
+	tracks, err := p.GetLibraryTracks(context.Background())
+	if err != nil {
+		t.Fatalf("GetLibraryTracks: %v", err)
+	}
+	if len(tracks) != 2 {
+		t.Fatalf("got %d tracks, want 2", len(tracks))
+	}
+	// Verify repeated strings share backing storage via interning.
+	if unsafe.StringData(tracks[0].Artist) != unsafe.StringData(tracks[1].Artist) {
+		t.Fatal("expected Artist strings to be interned")
+	}
+	if unsafe.StringData(tracks[0].Album) != unsafe.StringData(tracks[1].Album) {
+		t.Fatal("expected Album strings to be interned")
+	}
+	if unsafe.StringData(tracks[0].ArtworkURL) != unsafe.StringData(tracks[1].ArtworkURL) {
+		t.Fatal("expected ArtworkURL strings to be interned")
+	}
+	if unsafe.StringData(tracks[0].Genres[0]) != unsafe.StringData(tracks[1].Genres[0]) {
+		t.Fatal("expected Genre strings to be interned")
+	}
+	if unsafe.StringData(tracks[0].ArtworkPalette.BgColor) != unsafe.StringData(tracks[1].ArtworkPalette.BgColor) {
+		t.Fatal("expected ArtworkPalette.BgColor strings to be interned")
+	}
+
+	if _, err := p.GetLibraryPlaylists(context.Background()); err != nil {
+		t.Fatalf("GetLibraryPlaylists: %v", err)
+	}
+
+	p.libCacheMu.Lock()
+	haveTracks := p.tracksCache != nil && p.tracksCacheValid
+	havePlaylists := p.playlistsCache != nil && p.playlistsCacheValid
+	p.libCacheMu.Unlock()
+	if !haveTracks || !havePlaylists {
+		t.Fatalf("expected caches to be populated before TTL (tracks=%v playlists=%v)", haveTracks, havePlaylists)
+	}
+
+	// Wait for active TTL eviction without issuing any further API calls.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		p.libCacheMu.Lock()
+		evicted := p.tracksCache == nil && !p.tracksCacheValid && p.playlistsCache == nil && !p.playlistsCacheValid
+		p.libCacheMu.Unlock()
+		if evicted {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("library caches were not actively evicted after cacheTTL")
+}
+
+func BenchmarkFetchSongsPaginated_1000(b *testing.B) {
+	const totalSongs = 1000
+	const pageSize = 100
+	pages := make([][]byte, totalSongs/pageSize)
+	for pIdx := range pages {
+		data := make([]map[string]any, pageSize)
+		for j := range pageSize {
+			id := pIdx*pageSize + j
+			albumIdx := id / 12
+			artistIdx := albumIdx / 3
+			data[j] = map[string]any{
+				"id": fmt.Sprintf("i.%d", id),
+				"attributes": map[string]any{
+					"name":          fmt.Sprintf("Song Title %04d", id),
+					"artistName":    fmt.Sprintf("Artist Name %02d", artistIdx),
+					"albumName":     fmt.Sprintf("Album Collection %03d", albumIdx),
+					"genreNames":    []string{"Electronic", "Music"},
+					"contentRating": "clean",
+					"audioVariants": []string{"lossless", "alac"},
+					"artwork": map[string]any{
+						"url":     fmt.Sprintf("https://is1-ssl.mzstatic.com/image/thumb/Music126/%03d/{w}x{h}bb.jpg", albumIdx),
+						"bgColor": "1a1b26",
+					},
+				},
+			}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"data": data,
+			"meta": map[string]any{"total": totalSongs},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		pages[pIdx] = raw
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offset := 0
+		if q := r.URL.Query().Get("offset"); q != "" {
+			_, _ = fmt.Sscanf(q, "%d", &offset)
+		}
+		idx := offset / pageSize
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(pages[idx])
+	}))
+	defer srv.Close()
+
+	p := New(&config.Config{
+		AppleDeveloperToken: "dev",
+		AppleUserToken:      "usr",
+		StoreFront:          "us",
+	})
+	p.SetBaseURL(srv.URL)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		tracks, err := p.fetchSongsPaginated(ctx, "/me/library/songs?limit=100", false)
+		if err != nil || len(tracks) != totalSongs {
+			b.Fatalf("fetchSongsPaginated = %d, err=%v", len(tracks), err)
+		}
+	}
 }
