@@ -5421,6 +5421,69 @@ func BenchmarkAppendLog_SteadyState(b *testing.B) {
 	}
 }
 
+func TestSessionMaps_BoundedGrowth(t *testing.T) {
+	m := newModel(nil)
+	m.markRatingChecked("lib-0", "")
+	for i := range maxCachedRatings + 250 {
+		m.setRating(fmt.Sprintf("lib-%d", i), "", provider.RatingLoved)
+	}
+	if len(m.ratings) > maxCachedRatings {
+		t.Fatalf("len(m.ratings) = %d, exceeds cap %d", len(m.ratings), maxCachedRatings)
+	}
+	if got := m.ratings[fmt.Sprintf("lib-%d", maxCachedRatings+249)]; got != provider.RatingLoved {
+		t.Fatalf("latest rating missing after cap reset: got %v", got)
+	}
+	if m.checkedRatings["lib-0"] {
+		t.Fatal("expected checkedRatings to clear alongside ratings cap reset so evicted hearts can be re-fetched")
+	}
+
+	for i := range maxSkippedKeys + 250 {
+		markSkippedKey(&m.discovery.skipped, fmt.Sprintf("disc-%d", i))
+		markSkippedKey(&m.radio.skipped, fmt.Sprintf("rad-%d", i))
+	}
+	if len(m.discovery.skipped) > maxSkippedKeys {
+		t.Fatalf("len(m.discovery.skipped) = %d, exceeds cap %d", len(m.discovery.skipped), maxSkippedKeys)
+	}
+	if len(m.radio.skipped) > maxSkippedKeys {
+		t.Fatalf("len(m.radio.skipped) = %d, exceeds cap %d", len(m.radio.skipped), maxSkippedKeys)
+	}
+	if !m.discovery.skipped[fmt.Sprintf("disc-%d", maxSkippedKeys+249)] {
+		t.Fatal("latest discovery skipped key missing after cap reset")
+	}
+	if !m.radio.skipped[fmt.Sprintf("rad-%d", maxSkippedKeys+249)] {
+		t.Fatal("latest radio skipped key missing after cap reset")
+	}
+}
+
+func TestDropQueueAfter_KeepsEntireLargeBatchBlocked(t *testing.T) {
+	m := newModel(nil)
+	m.radio.skipped = map[string]bool{"stale-old-key": true}
+	const total = 2500
+	m.queueTracks = make([]provider.Track, total)
+	m.queueIDs = make([]string, total)
+	for i := range total {
+		id := fmt.Sprintf("cat-%d", i)
+		m.queueTracks[i] = provider.Track{
+			ID:     id,
+			Title:  fmt.Sprintf("Song %d", i),
+			Artist: fmt.Sprintf("Artist %d", i%50),
+		}
+		m.queueIDs[i] = id
+	}
+
+	_ = m.dropQueueAfter(&m.queueTracks[0])
+
+	if m.radio.skipped["stale-old-key"] {
+		t.Fatal("expected stale pre-batch skipped keys to be cleared before large drop batch")
+	}
+	for i := 1; i < total; i++ {
+		id := fmt.Sprintf("cat-%d", i)
+		if !m.radio.skipped[id] {
+			t.Fatalf("dropped track %q was evicted mid-batch from radio.skipped", id)
+		}
+	}
+}
+
 func TestArtworkLRU_ReusesDecodedImageAcrossTracksAndEvictsOldest(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
