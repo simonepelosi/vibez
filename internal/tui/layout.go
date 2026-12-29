@@ -172,7 +172,8 @@ type heroTotalDurKey struct {
 }
 
 type heroWaveProgKey struct {
-	pos, dur                 time.Duration
+	posSec, durSec           int
+	progFilled               int
 	colW, maxWaveW, screenX0 int
 	centered                 bool
 	themeGen                 uint64
@@ -197,7 +198,8 @@ type heroCardCacheKey struct {
 	outputBadge   string
 	catalogBadge  string
 	dur           time.Duration
-	pos           time.Duration
+	posSec        int
+	progFilled    int
 	bitrate       int
 	playing       bool
 	loading       bool
@@ -1135,7 +1137,6 @@ func (m *Model) buildHeroContentCached(contentW, h, screenX0 int) (raw, padded [
 		artURL:     m.artwork.url,
 		artCellAsp: m.artCellAsp,
 		hasTrack:   t != nil,
-		pos:        m.playerState.Position,
 		bitrate:    m.playerState.Bitrate,
 		playing:    m.playerState.Playing,
 		loading:    m.playerState.Loading,
@@ -1147,6 +1148,19 @@ func (m *Model) buildHeroContentCached(contentW, h, screenX0 int) (raw, padded [
 	}
 	if t != nil {
 		outBadge, catBadge := formatBadge(t, m.playerState.Bitrate)
+		posSec := int(m.playerState.Position.Seconds())
+		durSec := int(t.Duration.Seconds())
+		var colW, maxWaveW int
+		if useArt {
+			const gutter = 3
+			availRightW := max(1, contentW-artSize.Width-gutter)
+			colW = min(availRightW, max(70, availRightW*3/4))
+			maxWaveW = 56
+		} else {
+			colW = contentW
+			maxWaveW = 64
+		}
+		waveW := heroWaveWidth(posSec, durSec, colW, maxWaveW)
 		key.trackID = t.ID
 		key.title = t.Title
 		key.artist = t.Artist
@@ -1157,6 +1171,8 @@ func (m *Model) buildHeroContentCached(contentW, h, screenX0 int) (raw, padded [
 		key.outputBadge = outBadge
 		key.catalogBadge = catBadge
 		key.dur = t.Duration
+		key.posSec = posSec
+		key.progFilled = progressBarFilled(m.playerState.Position, t.Duration, waveW)
 		key.userRating = m.trackRating(t)
 	}
 
@@ -1334,15 +1350,58 @@ func (m *Model) cachedTotalDuration(dur time.Duration) string {
 	return s
 }
 
+// formattedDurationWidth returns the rendered width of fmt.Sprintf("%5s", views.FormatDuration(d))
+// for a duration whose truncated integer seconds is secs, without allocating.
+func formattedDurationWidth(secs int) int {
+	if secs < 0 {
+		return max(5, len(views.FormatDuration(time.Duration(secs)*time.Second)))
+	}
+	mins := secs / 60
+	w := 4 // "m:ss"
+	for mins >= 10 {
+		w++
+		mins /= 10
+	}
+	return max(5, w)
+}
+
+func heroWaveWidth(posSec, durSec, colW, maxWaveW int) int {
+	const gap = 2
+	leftW := formattedDurationWidth(posSec)
+	rightW := formattedDurationWidth(durSec)
+	waveW := max(8, colW-leftW-rightW-gap*2)
+	if maxWaveW > 0 && waveW > maxWaveW {
+		waveW = maxWaveW
+	}
+	return waveW
+}
+
+// progressBarFilled matches views.RenderProgressBar's cell fill count so cache
+// keys stay pixel-exact even on short tracks where cells advance mid-second.
+func progressBarFilled(pos, dur time.Duration, width int) int {
+	if width <= 0 || dur <= 0 {
+		return 0
+	}
+	ratio := float64(pos) / float64(dur)
+	if ratio > 1 {
+		ratio = 1
+	}
+	return int(ratio * float64(width))
+}
+
 func (m *Model) buildWaveProgressRow(t *provider.Track, colW, maxWaveW, screenX0 int, centered bool) (line string, progX0, progX1 int) {
+	posSec := int(m.playerState.Position.Seconds())
+	durSec := int(t.Duration.Seconds())
+	waveW := heroWaveWidth(posSec, durSec, colW, maxWaveW)
 	key := heroWaveProgKey{
-		pos:      m.playerState.Position,
-		dur:      t.Duration,
-		colW:     colW,
-		maxWaveW: maxWaveW,
-		screenX0: screenX0,
-		centered: centered,
-		themeGen: styles.ThemeGen(),
+		posSec:     posSec,
+		durSec:     durSec,
+		progFilled: progressBarFilled(m.playerState.Position, t.Duration, waveW),
+		colW:       colW,
+		maxWaveW:   maxWaveW,
+		screenX0:   screenX0,
+		centered:   centered,
+		themeGen:   styles.ThemeGen(),
 	}
 	if m.layoutCache.waveProgV != "" && m.layoutCache.waveProgK == key {
 		return m.layoutCache.waveProgV, m.layoutCache.waveProgX0, m.layoutCache.waveProgX1
@@ -1355,7 +1414,7 @@ func (m *Model) buildWaveProgressRow(t *provider.Track, colW, maxWaveW, screenX0
 	rightW := lipgloss.Width(right)
 
 	const gap = 2
-	waveW := max(8, colW-leftW-rightW-gap*2)
+	waveW = max(8, colW-leftW-rightW-gap*2)
 	if maxWaveW > 0 && waveW > maxWaveW {
 		waveW = maxWaveW
 	}
