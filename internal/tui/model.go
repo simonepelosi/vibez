@@ -3453,10 +3453,19 @@ func (m *Model) dropQueueAfter(seed *provider.Track) tea.Cmd {
 	// Blacklist the dropped tracks so the imminent radio refill can't hand
 	// them right back — station results are often the very same tracks
 	// (same album/playlist context as the seed), and the refill's dedup
-	// only checks what's still in the queue.
-	for _, t := range m.queueTracks[seedIdx+1:] {
-		markSkippedKey(&m.radio.skipped, views.PlaybackID(t))
-		markSkippedKey(&m.radio.skipped, strings.ToLower(t.Artist+"||"+t.Title))
+	// only checks what's still in the queue. Make room once before the batch
+	// so large queues are never cleared midway through the drop loop.
+	dropped := m.queueTracks[seedIdx+1:]
+	if m.radio.skipped == nil {
+		m.radio.skipped = make(map[string]bool, len(dropped)*2)
+	} else if len(m.radio.skipped)+len(dropped)*2 > maxSkippedKeys {
+		clear(m.radio.skipped)
+	}
+	for _, t := range dropped {
+		if id := views.PlaybackID(t); id != "" {
+			m.radio.skipped[id] = true
+		}
+		m.radio.skipped[strings.ToLower(t.Artist+"||"+t.Title)] = true
 	}
 	m.queueTracks = m.queueTracks[:seedIdx+1]
 	m.queueIDs = m.queueIDs[:seedIdx+1]
@@ -4141,6 +4150,8 @@ func (m *Model) setRating(trackID, catalogID string, r provider.Rating) {
 				m.ratings = make(map[string]provider.Rating)
 			} else if _, exists := m.ratings[id]; !exists && len(m.ratings) >= maxCachedRatings {
 				clear(m.ratings)
+				// Also reset checkedRatings so evicted tracks can be re-fetched on demand.
+				clear(m.checkedRatings)
 			}
 			m.ratings[id] = r
 		}
