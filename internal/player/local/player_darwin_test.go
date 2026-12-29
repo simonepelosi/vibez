@@ -283,3 +283,24 @@ func TestDarwinConcurrentTransportControls(t *testing.T) {
 	wg.Wait()
 	_ = p.Stop()
 }
+
+func TestDarwinShuffle(t *testing.T) {
+	dir := t.TempDir()
+	var tracks []provider.Track
+	for _, id := range numberedIDs(12) {
+		path := filepath.Join(dir, id+".wav")
+		writePCM(t, path, 44100, 44100*5)
+		tracks = append(tracks, provider.Track{ID: "local:" + path})
+	}
+	p, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	p.LoadTracks(tracks[:1])
+	_ = p.SetQueue([]string{tracks[0].ID})
+	if s, _ := p.GetState(); s.Error != "" {
+		t.Skipf("no audio output available: %s", s.Error)
+	}
+	checkShuffle(t, p, tracks)
+}

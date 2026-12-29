@@ -74,6 +74,21 @@ func TestLinuxRemoveLastTrackResetsIndexAndNextDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestLinuxShuffle(t *testing.T) {
+	dir := t.TempDir()
+	var tracks []provider.Track
+	for _, id := range numberedIDs(12) {
+		path := filepath.Join(dir, id+".flac")
+		if err := os.WriteFile(path, []byte("fLaC"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tracks = append(tracks, provider.Track{ID: "local:" + path})
+	}
+	p := newWithEngine(&fakeGST{})
+	defer func() { _ = p.Close() }()
+	checkShuffle(t, p, tracks)
+}
+
 func TestLinuxAppendQueueConcurrentWithLoadTracks(t *testing.T) {
 	dir := t.TempDir()
 	f1 := filepath.Join(dir, "a.flac")

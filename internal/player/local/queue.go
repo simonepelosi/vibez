@@ -1,4 +1,4 @@
-//go:build windows
+//go:build linux || windows || (darwin && cgo)
 
 package local
 
@@ -179,12 +179,44 @@ func (q *queue) advance(auto bool) bool {
 	case pos+1 < len(q.order):
 		q.cur = q.indexOf(q.order[pos+1])
 	case q.repeat == player.RepeatModeAll:
-		q.newShuffleCycle()
-		q.cur = q.indexOf(q.order[0])
+		q.restart()
 	default:
 		return false
 	}
 	return true
+}
+
+// restart goes back to the first entry, or under shuffle to the first of a new
+// random pass.
+func (q *queue) restart() {
+	switch {
+	case q.cur < 0:
+	case q.shuffle:
+		q.newShuffleCycle()
+		q.cur = q.indexOf(q.order[0])
+	default:
+		q.cur = 0
+	}
+}
+
+// startAt makes the entry at idx current. Under shuffle that opens a new pass,
+// so the entries before idx still get their turn.
+func (q *queue) startAt(idx int) {
+	q.cur = idx
+	if q.shuffle {
+		q.newShuffleCycle()
+		pos := q.orderPos()
+		q.order[0], q.order[pos] = q.order[pos], q.order[0]
+	}
+}
+
+// tracks returns a copy of the entries' tracks in queue order.
+func (q *queue) tracks() []provider.Track {
+	out := make([]provider.Track, len(q.entries))
+	for i, e := range q.entries {
+		out[i] = e.track
+	}
+	return out
 }
 
 // previous moves cur to the entry that played before, wrapping only under

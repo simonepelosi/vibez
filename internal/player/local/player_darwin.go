@@ -396,8 +396,7 @@ type Player struct {
 	state      player.State
 	bcast      player.Broadcast
 	closed     bool
-	queue      []provider.Track
-	idx        int
+	q          queue
 	ended      bool
 	audio      *audioRef
 	sampleRate float64
@@ -414,6 +413,7 @@ type Player struct {
 func New(_ func(string)) (*Player, error) {
 	p := &Player{
 		state:      player.State{Volume: 1},
+		q:          newQueue(),
 		done:       make(chan struct{}),
 		pollWakeCh: make(chan struct{}, 1),
 		eosCh:      make(chan struct{}, 1),
@@ -647,12 +647,12 @@ func (p *Player) Play() error {
 	p.cmdMu.Lock()
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
-	if (p.ended || p.audio == nil) && len(p.queue) > 0 {
-		if p.ended || p.idx < 0 || p.idx >= len(p.queue) {
-			p.idx = 0
+	if (p.ended || p.audio == nil) && p.q.cur >= 0 {
+		if p.ended {
+			p.q.restart()
 		}
 		p.ended = false
-		t := p.queue[p.idx]
+		t, _ := p.q.current()
 		p.mu.Unlock()
 		p.playTrackLocked(t)
 		return nil
@@ -705,23 +705,11 @@ func (p *Player) Next() error {
 	p.cmdMu.Lock()
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
-	if len(p.queue) == 0 {
+	if p.q.cur < 0 {
 		p.mu.Unlock()
 		return nil
 	}
-	if p.idx < 0 || p.idx >= len(p.queue) {
-		p.idx = 0
-	}
-	// RepeatModeOne (restart the current track.)
-	if p.state.RepeatMode == player.RepeatModeOne {
-		t := p.queue[p.idx]
-		p.mu.Unlock()
-		p.playTrackLocked(t)
-		return nil
-	}
-
-	// RepeatModeOff (stop at the end of queue)
-	if p.state.RepeatMode == player.RepeatModeOff && p.idx >= len(p.queue)-1 {
+	if !p.q.advance(true) {
 		p.ended = true
 		p.state.Playing = false
 		p.state.Position = 0
@@ -730,8 +718,7 @@ func (p *Player) Next() error {
 		p.broadcast(s)
 		return nil
 	}
-	p.idx = (p.idx + 1) % len(p.queue)
-	t := p.queue[p.idx]
+	t, _ := p.q.current()
 	p.mu.Unlock()
 	p.playTrackLocked(t)
 	return nil
@@ -741,7 +728,7 @@ func (p *Player) Previous() error {
 	p.cmdMu.Lock()
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
-	if len(p.queue) == 0 {
+	if p.q.cur < 0 {
 		p.mu.Unlock()
 		return nil
 	}
@@ -750,12 +737,12 @@ func (p *Player) Previous() error {
 		p.seekLocked(0)
 		return nil
 	}
-	if p.idx <= 0 || p.idx >= len(p.queue) {
-		p.idx = len(p.queue) - 1
+	if p.q.cur == 0 && !p.q.shuffle {
+		p.q.cur = len(p.q.entries) - 1
 	} else {
-		p.idx--
+		p.q.previous()
 	}
-	t := p.queue[p.idx]
+	t, _ := p.q.current()
 	p.mu.Unlock()
 	p.playTrackLocked(t)
 	return nil
@@ -829,14 +816,13 @@ func (p *Player) SetQueue(ids []string) error {
 	p.cmdMu.Lock()
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
-	newQueue := tracksForIDs(p.allTracks, ids)
-	if len(newQueue) == 0 {
+	tracks := tracksForIDs(p.allTracks, ids)
+	if len(tracks) == 0 {
 		p.mu.Unlock()
 		return nil
 	}
-	p.queue = newQueue
-	p.idx = 0
-	t := p.queue[0]
+	p.q.reset(tracks)
+	t := tracks[0]
 	p.mu.Unlock()
 	p.playTrackLocked(t)
 	return nil
@@ -846,16 +832,15 @@ func (p *Player) SetPlaylist(_ string, startIdx int) error {
 	p.cmdMu.Lock()
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
-	if len(p.queue) == 0 {
+	if p.q.cur < 0 {
 		p.mu.Unlock()
 		return nil
 	}
-	if startIdx >= 0 && startIdx < len(p.queue) {
-		p.idx = startIdx
-	} else {
-		p.idx = 0
+	if startIdx < 0 || startIdx >= len(p.q.entries) {
+		startIdx = 0
 	}
-	t := p.queue[p.idx]
+	p.q.startAt(startIdx)
+	t, _ := p.q.current()
 	p.mu.Unlock()
 	p.playTrackLocked(t)
 	return nil
@@ -870,20 +855,14 @@ func (p *Player) AppendQueue(ids []string) error {
 		p.mu.Unlock()
 		return nil
 	}
-	wasEmpty := len(p.queue) == 0
-	wasEnded := p.ended && !p.state.Playing
-	firstNewIdx := len(p.queue)
-	p.queue = append(p.queue, extra...)
-	if wasEmpty {
-		p.idx = 0
-		p.ended = false
-	} else if wasEnded {
-		p.idx = firstNewIdx
+	start := p.q.cur < 0 || (p.ended && !p.state.Playing)
+	p.q.add(extra, start)
+	if start {
 		p.ended = false
 	}
 	t := extra[0]
 	p.mu.Unlock()
-	if wasEmpty || wasEnded {
+	if start {
 		p.playTrackLocked(t)
 	}
 	return nil
@@ -891,6 +870,7 @@ func (p *Player) AppendQueue(ids []string) error {
 
 func (p *Player) SetShuffle(on bool) error {
 	p.mu.Lock()
+	p.q.setShuffle(on)
 	p.state.ShuffleMode = on
 	p.mu.Unlock()
 	return nil
@@ -898,6 +878,7 @@ func (p *Player) SetShuffle(on bool) error {
 
 func (p *Player) SetRepeat(mode int) error {
 	p.mu.Lock()
+	p.q.repeat = mode
 	p.state.RepeatMode = mode
 	p.mu.Unlock()
 	return nil
@@ -943,20 +924,15 @@ func (p *Player) RemoveFromQueue(idx int) error {
 	defer p.cmdMu.Unlock()
 	p.mu.Lock()
 	var old *audioRef
-	if idx >= 0 && idx < len(p.queue) {
-		p.queue = append(p.queue[:idx], p.queue[idx+1:]...)
-		switch {
-		case idx == p.idx:
-			p.state.Track = nil
-			p.state.Playing = false
-			p.state.Position = 0
-			old = p.audio
-			p.audio = nil
-			if len(p.queue) == 0 || p.idx >= len(p.queue) {
-				p.idx = 0
-			}
-		case idx < p.idx:
-			p.idx--
+	wasCurrent, succeeded, _ := p.q.remove(idx)
+	if wasCurrent {
+		p.state.Track = nil
+		p.state.Playing = false
+		p.state.Position = 0
+		old = p.audio
+		p.audio = nil
+		if !succeeded {
+			p.q.restart()
 		}
 	}
 	s := p.state
@@ -970,19 +946,7 @@ func (p *Player) RemoveFromQueue(idx int) error {
 
 func (p *Player) MoveInQueue(from, to int) error {
 	p.mu.Lock()
-	if from >= 0 && from < len(p.queue) && to >= 0 && to < len(p.queue) {
-		t := p.queue[from]
-		p.queue = append(p.queue[:from], p.queue[from+1:]...)
-		p.queue = append(p.queue[:to], append([]provider.Track{t}, p.queue[to:]...)...)
-		switch {
-		case from == p.idx:
-			p.idx = to
-		case from < p.idx && to >= p.idx:
-			p.idx--
-		case from > p.idx && to <= p.idx:
-			p.idx++
-		}
-	}
+	p.q.move(from, to)
 	p.mu.Unlock()
 	return nil
 }
@@ -993,8 +957,7 @@ func (p *Player) ClearQueue() error {
 	p.mu.Lock()
 	old := p.audio
 	p.audio = nil
-	p.queue = nil
-	p.idx = 0
+	p.q.clear()
 	p.state.Track = nil
 	p.state.Playing = false
 	s := p.state
@@ -1031,19 +994,14 @@ func (p *Player) GetState() (*player.State, error) {
 func (p *Player) Queue() []provider.Track {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	out := make([]provider.Track, len(p.queue))
-	copy(out, p.queue)
-	return out
+	return p.q.tracks()
 }
 
 // QueueIndex returns the index of the currently active track in Queue(), or -1 when empty.
 func (p *Player) QueueIndex() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if len(p.queue) == 0 {
-		return -1
-	}
-	return p.idx
+	return p.q.cur
 }
 
 func (p *Player) Subscribe() <-chan player.State {
@@ -1074,8 +1032,7 @@ func (p *Player) Close() error {
 func (p *Player) LoadTracks(tracks []provider.Track) {
 	p.mu.Lock()
 	p.allTracks = append([]provider.Track{}, tracks...)
-	p.queue = append([]provider.Track{}, tracks...)
-	p.idx = 0
+	p.q.reset(tracks)
 	p.mu.Unlock()
 }
 
