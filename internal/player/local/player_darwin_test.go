@@ -75,6 +75,53 @@ func TestSwitchNearEndOfTrack(t *testing.T) {
 	}
 }
 
+// TestVolumeCarriesAcrossTracks checks the volume CoreAudio is really applying.
+// Every track gets its own audio queue, and a new queue starts at full volume.
+func TestVolumeCarriesAcrossTracks(t *testing.T) {
+	dir := t.TempDir()
+	var tracks []provider.Track
+	var ids []string
+	for _, name := range []string{"a", "b"} {
+		id := "local:" + filepath.Join(dir, name+".wav")
+		writePCM(t, id[len("local:"):], 44100, 44100*5)
+		tracks = append(tracks, provider.Track{ID: id})
+		ids = append(ids, id)
+	}
+
+	p, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	p.LoadTracks(tracks)
+
+	check := func(when string, want float64) {
+		t.Helper()
+		if got := p.queueVolume(); math.Abs(got-want) > 0.001 {
+			t.Errorf("%s: queue volume = %v, want %v", when, got, want)
+		}
+	}
+
+	// A saved volume is restored before anything plays.
+	_ = p.SetVolume(0.25)
+	_ = p.SetQueue(ids)
+	if s, _ := p.GetState(); s.Error != "" {
+		t.Skipf("no audio output available: %s", s.Error)
+	}
+	check("first track", 0.25)
+
+	_ = p.SetVolume(0.5)
+	check("after SetVolume", 0.5)
+	_ = p.Next()
+	check("next track", 0.5)
+	_ = p.Seek(time.Second)
+	check("after seek", 0.5)
+
+	_ = p.SetVolume(0)
+	_ = p.Previous()
+	check("previous track while muted", 0)
+}
+
 // writePCM writes frames of 24-bit stereo silence at rate as a WAV or AIFF
 // file, chosen by the path's extension.
 func writePCM(t *testing.T, path string, rate uint32, frames uint32) {

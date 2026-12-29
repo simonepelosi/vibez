@@ -275,6 +275,12 @@ static void vibez_set_volume(vibez_audio_state *s, float v){
 	AudioQueueSetParameter(s->queue, kAudioQueueParam_Volume, v);
 }
 
+static float vibez_get_volume(vibez_audio_state *s){
+	AudioQueueParameterValue v = 0;
+	if (!s || !s->queue || AudioQueueGetParameter(s->queue, kAudioQueueParam_Volume, &v) != noErr) return -1.0f;
+	return v;
+}
+
 static SInt64 vibez_get_position(vibez_audio_state *s){
 	if (!s || !s->file) return 0;
 	SInt64 frame = 0;
@@ -638,6 +644,8 @@ func (p *Player) playTrackLocked(t provider.Track) {
 		}
 		C.vibez_set_eq_gains(raw, &cg[0], C.int(len(cg)))
 	}
+	// A new queue starts at full volume.
+	C.vibez_set_volume(raw, C.float(s.Volume))
 	C.vibez_start(raw)
 	ref.release()
 	p.broadcast(s)
@@ -813,6 +821,21 @@ func (p *Player) SetVolume(v float64) error {
 	}
 	p.broadcast(s)
 	return nil
+}
+
+// queueVolume returns the volume CoreAudio is applying to the current track, or
+// -1 if there is none. Tests use it, since cgo isn't available in test files.
+func (p *Player) queueVolume() float64 {
+	p.cmdMu.Lock()
+	defer p.cmdMu.Unlock()
+	p.mu.RLock()
+	ref := p.audio
+	p.mu.RUnlock()
+	if ref == nil || !ref.acquire() {
+		return -1
+	}
+	defer ref.release()
+	return float64(C.vibez_get_volume(ref.s))
 }
 
 func (p *Player) SetAudioBitrate(kbps int) error {
