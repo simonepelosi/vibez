@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1933,6 +1934,75 @@ func TestModel_Update_PlayerStateMsg_ContentRestricted(t *testing.T) {
 	_, cmd := m.Update(st)
 	_ = cmd
 	// Restricted content should not set errMsg but should log.
+}
+
+// The player advances past an unavailable track itself and says so with
+// SkippedID. Calling Next as well would skip the playable track after it, or
+// stop playback when that track is the last one.
+func TestModel_Update_PlayerStateMsg_UnavailableTrackAdvancesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		skippedID string
+		wantNext  bool
+		wantIDs   []string
+	}{
+		{"player already advanced", "a", false, []string{"b", "c"}},
+		{"player did not advance", "", true, []string{"a", "b", "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := newMockPlayer()
+			m := newModel(mp)
+			m.stateCh = nil // so no returned command waits for a state
+			m.queueTracks = []provider.Track{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+			m.queueIDs = []string{"a", "b", "c"}
+			_, cmd := m.Update(playerStateMsg{
+				Error:     "CONTENT_RESTRICTED: track unavailable",
+				SkippedID: tc.skippedID,
+				Track:     &provider.Track{ID: "a"},
+			})
+			if cmd != nil {
+				if batch, ok := cmd().(tea.BatchMsg); ok {
+					for _, c := range batch {
+						c()
+					}
+				}
+			}
+			if mp.nextCalled != tc.wantNext {
+				t.Errorf("Next called = %v, want %v", mp.nextCalled, tc.wantNext)
+			}
+			if !slices.Equal(m.queueIDs, tc.wantIDs) {
+				t.Errorf("queue = %v, want %v", m.queueIDs, tc.wantIDs)
+			}
+		})
+	}
+}
+
+// Bursts collapse to the newest state, but a skip, error or log line is
+// delivered even when more states are already waiting behind it.
+func TestWaitForState_KeepsEventsInBurst(t *testing.T) {
+	for name, event := range map[string]player.State{
+		"skip":  {SkippedID: "a"},
+		"error": {Error: "failed"},
+		"log":   {Logs: []string{"line"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ch := make(chan player.State, 5)
+			ch <- player.State{Position: 1}
+			ch <- player.State{Position: 2}
+			ch <- event
+			ch <- player.State{Position: 3}
+			ch <- player.State{Position: 4}
+
+			got, ok := waitForState(ch)().(playerStateMsg)
+			if !ok || !reflect.DeepEqual(player.State(got), event) {
+				t.Fatalf("first state = %+v, want the event %+v", got, event)
+			}
+			got, ok = waitForState(ch)().(playerStateMsg)
+			if !ok || got.Position != 4 {
+				t.Fatalf("second state = %+v, want the newest (position 4)", got)
+			}
+		})
+	}
 }
 
 func TestModel_Update_PlayerStateMsg_GenericError(t *testing.T) {

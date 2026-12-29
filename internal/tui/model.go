@@ -791,7 +791,9 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 		// (paused → buffering → playing). Processing each one floods the event
 		// loop and starves glowTick, causing the animation to freeze. Collapsing
 		// the burst into a single Update cycle keeps the UI responsive.
-		for {
+		// A state carrying a one-off event is never collapsed: the states after
+		// it don't repeat the event, so it would be lost.
+		for !hasEvent(s) {
 			select {
 			case newer, ok := <-ch:
 				if !ok {
@@ -802,7 +804,14 @@ func waitForState(ch <-chan player.State) tea.Cmd {
 				return playerStateMsg(s)
 			}
 		}
+		return playerStateMsg(s)
 	}
+}
+
+// hasEvent reports whether s carries something delivered only once: a skipped
+// track, an error, or log lines.
+func hasEvent(s player.State) bool {
+	return s.SkippedID != "" || s.Error != "" || len(s.Logs) > 0
 }
 
 // ── Update ────────────────────────────────────────────────────────────────
@@ -916,8 +925,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if s.Error != "" {
 			if strings.Contains(s.Error, "CONTENT_RESTRICTED") {
 				// Track is region-locked or unavailable in this storefront.
-				// Log it silently and skip to the next track — same behaviour
-				// as any streaming app encountering a restricted title.
+				// Log it silently; playback moves on to the next track, as in
+				// any streaming app encountering a restricted title.
 				title := "track"
 				if s.Track != nil {
 					title = s.Track.Artist + " — " + s.Track.Title
@@ -926,7 +935,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				m.appendLog(fmt.Sprintf("[skip] restricted: %s", title))
-				if m.player != nil {
+				// A player that sets SkippedID has already moved on; another
+				// Next would skip the playable track it moved to.
+				if m.player != nil && s.SkippedID == "" {
 					cmds = append(cmds, m.playerCmd(func(p player.Player) error { return p.Next() }))
 				}
 			} else {
