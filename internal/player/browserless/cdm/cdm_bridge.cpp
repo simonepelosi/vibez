@@ -60,37 +60,86 @@ double wall_time_seconds() {
 #endif
 
 class BufferImpl : public cdm::Buffer {
-    std::vector<uint8_t> data_;
+    std::unique_ptr<uint8_t[]> data_;
+    uint32_t capacity_ = 0;
+    uint32_t size_ = 0;
+    std::atomic<bool>* pool_in_use_ = nullptr; // non-null => Host11Impl reusable scratch slot
+
 public:
     static constexpr uint32_t kMaxCdmBufferSize = 64u << 20;
+    static constexpr uint32_t kMaxPooledBufferSize = 256u << 10;
 
     explicit BufferImpl(uint32_t cap) {
         if (cap > 0 && cap <= kMaxCdmBufferSize) {
-            try {
-                data_.resize(cap);
-            } catch (...) {
-                data_.clear();
+            uint8_t* raw = new (std::nothrow) uint8_t[cap];
+            if (raw) {
+                data_.reset(raw);
+                capacity_ = cap;
+                size_ = cap;
             }
         }
     }
+
+    explicit BufferImpl(std::atomic<bool>* poolFlag) : pool_in_use_(poolFlag) {}
+
     bool allocatedOK(uint32_t expectedCap) const {
-        return expectedCap == 0 || (expectedCap <= kMaxCdmBufferSize && data_.size() == expectedCap);
+        return expectedCap == 0 || (expectedCap <= kMaxCdmBufferSize && capacity_ >= expectedCap && data_ != nullptr);
     }
-    void Destroy() override { delete this; }
-    uint32_t Capacity() const override { return static_cast<uint32_t>(data_.capacity()); }
-    uint8_t* Data() override { return data_.data(); }
-    void SetSize(uint32_t s) override {
-        if (s > kMaxCdmBufferSize) {
-            data_.clear();
+
+    bool preparePooled(uint32_t cap) {
+        if (cap > kMaxPooledBufferSize) {
+            return false;
+        }
+        if (cap > capacity_) {
+            // Grow in powers of two starting at 4 KiB to avoid churn across variable AAC frames.
+            uint32_t allocCap = 4096u;
+            while (allocCap < cap && allocCap < kMaxPooledBufferSize) {
+                allocCap <<= 1;
+            }
+            if (allocCap > kMaxPooledBufferSize) {
+                allocCap = kMaxPooledBufferSize;
+            }
+            uint8_t* raw = new (std::nothrow) uint8_t[allocCap];
+            if (!raw) {
+                return false;
+            }
+            data_.reset(raw);
+            capacity_ = allocCap;
+        }
+        size_ = cap;
+        return true;
+    }
+
+    void wipeAndRelease() {
+        if (data_ && capacity_ > 0) {
+            std::memset(data_.get(), 0, capacity_);
+        }
+        data_.reset();
+        capacity_ = 0;
+        size_ = 0;
+    }
+
+    void Destroy() override {
+        if (pool_in_use_ != nullptr) {
+            size_ = 0;
+            pool_in_use_->store(false, std::memory_order_release);
             return;
         }
-        try {
-            data_.resize(s);
-        } catch (...) {
-            data_.clear();
-        }
+        delete this;
     }
-    uint32_t Size() const override { return static_cast<uint32_t>(data_.size()); }
+
+    uint32_t Capacity() const override { return capacity_; }
+    uint8_t* Data() override { return data_.get(); }
+
+    void SetSize(uint32_t s) override {
+        if (s > capacity_) {
+            size_ = 0;
+            return;
+        }
+        size_ = s;
+    }
+
+    uint32_t Size() const override { return size_; }
 };
 
 class DecryptedBlockImpl : public cdm::DecryptedBlock {
@@ -125,6 +174,8 @@ public:
     std::atomic<int> active_callbacks{0};
 
     std::atomic<bool> destroyed{false};
+    std::atomic<bool> scratch_in_use{false};
+    BufferImpl scratch_buf{&scratch_in_use};
     bool initialized = false;
     uint32_t next_promise_id = 1;
     uint32_t cert_promise_id = 0;
@@ -192,10 +243,31 @@ public:
         });
     }
 
+    void releaseScratchBuffer() {
+        bool expected = false;
+        if (scratch_in_use.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            scratch_buf.wipeAndRelease();
+            // Leave scratch_in_use=true permanently after destroy so no late
+            // callback can touch released storage.
+        }
+    }
+
     cdm::Buffer* Allocate(uint32_t capacity) override {
         CallbackGuard guard(*this);
         if (destroyed.load(std::memory_order_acquire) || capacity > BufferImpl::kMaxCdmBufferSize) {
             return nullptr;
+        }
+        // Fast path: reuse a single lock-free scratch buffer for typical audio
+        // samples (<= 256 KiB) without per-frame heap allocation or zero-fill.
+        if (capacity <= BufferImpl::kMaxPooledBufferSize) {
+            bool expected = false;
+            if (scratch_in_use.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                if (scratch_buf.preparePooled(capacity)) {
+                    return &scratch_buf;
+                }
+                scratch_in_use.store(false, std::memory_order_release);
+                return nullptr;
+            }
         }
         try {
             auto* buf = new (std::nothrow) BufferImpl(capacity);
@@ -867,6 +939,7 @@ void cdm_context_destroy(cdm_context_t* ctx) {
         }
         if (ctx->host) {
             ctx->host->waitCallbacksIdle();
+            ctx->host->releaseScratchBuffer();
             retire_host(std::move(ctx->host));
         }
         std::vector<cdm::SubsampleEntry>().swap(ctx->scratch_subs);
