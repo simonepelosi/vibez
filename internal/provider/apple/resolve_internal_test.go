@@ -844,11 +844,60 @@ func TestLibraryCache_ActiveTTLEvictionAndStringInterning(t *testing.T) {
 		evicted := p.tracksCache == nil && !p.tracksCacheValid && p.playlistsCache == nil && !p.playlistsCacheValid
 		p.libCacheMu.Unlock()
 		if evicted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	p.libCacheMu.Lock()
+	if p.tracksCache != nil || p.tracksCacheValid || p.playlistsCache != nil || p.playlistsCacheValid {
+		p.libCacheMu.Unlock()
+		t.Fatal("library caches were not actively evicted after cacheTTL")
+	}
+	p.libCacheMu.Unlock()
+
+	// Invalidating one cache must not cancel TTL eviction of the other cache.
+	if _, err := p.GetLibraryTracks(context.Background()); err != nil {
+		t.Fatalf("GetLibraryTracks #2: %v", err)
+	}
+	if _, err := p.GetLibraryPlaylists(context.Background()); err != nil {
+		t.Fatalf("GetLibraryPlaylists #2: %v", err)
+	}
+	p.invalidatePlaylistsCache()
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		p.libCacheMu.Lock()
+		tracksEvicted := p.tracksCache == nil && !p.tracksCacheValid
+		p.libCacheMu.Unlock()
+		if tracksEvicted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	p.libCacheMu.Lock()
+	if p.tracksCache != nil || p.tracksCacheValid {
+		p.libCacheMu.Unlock()
+		t.Fatal("tracksCache was not evicted after invalidatePlaylistsCache()")
+	}
+	p.libCacheMu.Unlock()
+
+	if _, err := p.GetLibraryTracks(context.Background()); err != nil {
+		t.Fatalf("GetLibraryTracks #3: %v", err)
+	}
+	if _, err := p.GetLibraryPlaylists(context.Background()); err != nil {
+		t.Fatalf("GetLibraryPlaylists #3: %v", err)
+	}
+	p.invalidateTracksCache()
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		p.libCacheMu.Lock()
+		playlistsEvicted := p.playlistsCache == nil && !p.playlistsCacheValid
+		p.libCacheMu.Unlock()
+		if playlistsEvicted {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatal("library caches were not actively evicted after cacheTTL")
+	t.Fatal("playlistsCache was not evicted after invalidateTracksCache()")
 }
 
 func BenchmarkFetchSongsPaginated_1000(b *testing.B) {

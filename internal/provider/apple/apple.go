@@ -181,11 +181,12 @@ type AppleProvider struct {
 	sf   string // cached storefront, populated on first use
 
 	libCacheMu          sync.Mutex
-	libCacheGen         uint64
+	tracksCacheGen      uint64
 	tracksCache         []provider.Track
 	tracksCacheValid    bool
 	tracksCachedAt      time.Time
 	tracksEvictTimer    *time.Timer
+	playlistsCacheGen   uint64
 	playlistsCache      []provider.Playlist
 	playlistsCacheValid bool
 	playlistsCachedAt   time.Time
@@ -230,7 +231,8 @@ func (a *AppleProvider) now() time.Time {
 // next query re-fetches from the Apple Music API.
 func (a *AppleProvider) InvalidateLibraryCache() {
 	a.libCacheMu.Lock()
-	a.libCacheGen++
+	a.tracksCacheGen++
+	a.playlistsCacheGen++
 	a.clearTracksCacheLocked()
 	a.clearPlaylistsCacheLocked()
 	a.libCacheMu.Unlock()
@@ -238,14 +240,14 @@ func (a *AppleProvider) InvalidateLibraryCache() {
 
 func (a *AppleProvider) invalidateTracksCache() {
 	a.libCacheMu.Lock()
-	a.libCacheGen++
+	a.tracksCacheGen++
 	a.clearTracksCacheLocked()
 	a.libCacheMu.Unlock()
 }
 
 func (a *AppleProvider) invalidatePlaylistsCache() {
 	a.libCacheMu.Lock()
-	a.libCacheGen++
+	a.playlistsCacheGen++
 	a.clearPlaylistsCacheLocked()
 	a.libCacheMu.Unlock()
 }
@@ -272,7 +274,7 @@ func (a *AppleProvider) clearPlaylistsCacheLocked() {
 
 func (a *AppleProvider) evictTracksCacheIfGen(gen uint64) {
 	a.libCacheMu.Lock()
-	if a.libCacheGen == gen {
+	if a.tracksCacheGen == gen {
 		a.tracksEvictTimer = nil
 		a.clearTracksCacheLocked()
 	}
@@ -281,7 +283,7 @@ func (a *AppleProvider) evictTracksCacheIfGen(gen uint64) {
 
 func (a *AppleProvider) evictPlaylistsCacheIfGen(gen uint64) {
 	a.libCacheMu.Lock()
-	if a.libCacheGen == gen {
+	if a.playlistsCacheGen == gen {
 		a.playlistsEvictTimer = nil
 		a.clearPlaylistsCacheLocked()
 	}
@@ -1295,7 +1297,7 @@ func internTrackStrings(tracks []provider.Track) {
 
 func (a *AppleProvider) GetLibraryTracks(ctx context.Context) ([]provider.Track, error) {
 	a.libCacheMu.Lock()
-	startGen := a.libCacheGen
+	startGen := a.tracksCacheGen
 	if a.tracksCacheValid {
 		if a.cacheTTL > 0 && a.now().Sub(a.tracksCachedAt) < a.cacheTTL {
 			cached := slices.Clone(a.tracksCache)
@@ -1317,11 +1319,11 @@ func (a *AppleProvider) GetLibraryTracks(ctx context.Context) ([]provider.Track,
 	}
 
 	a.libCacheMu.Lock()
-	if a.libCacheGen == startGen && a.cacheTTL > 0 {
+	if a.tracksCacheGen == startGen && a.cacheTTL > 0 {
 		a.tracksCache = slices.Clone(tracks)
 		a.tracksCacheValid = true
 		a.tracksCachedAt = a.now()
-		gen := a.libCacheGen
+		gen := a.tracksCacheGen
 		if a.tracksEvictTimer != nil {
 			a.tracksEvictTimer.Stop()
 		}
@@ -1516,7 +1518,7 @@ func compactNonEmptyPlaylists(playlists []provider.Playlist) []provider.Playlist
 
 func (a *AppleProvider) GetLibraryPlaylists(ctx context.Context) ([]provider.Playlist, error) {
 	a.libCacheMu.Lock()
-	startGen := a.libCacheGen
+	startGen := a.playlistsCacheGen
 	if a.playlistsCacheValid {
 		if a.cacheTTL > 0 && a.now().Sub(a.playlistsCachedAt) < a.cacheTTL {
 			cached := slices.Clone(a.playlistsCache)
@@ -1541,11 +1543,11 @@ func (a *AppleProvider) GetLibraryPlaylists(ctx context.Context) ([]provider.Pla
 	}
 
 	a.libCacheMu.Lock()
-	if a.libCacheGen == startGen && a.cacheTTL > 0 {
+	if a.playlistsCacheGen == startGen && a.cacheTTL > 0 {
 		a.playlistsCache = slices.Clone(playlists)
 		a.playlistsCacheValid = true
 		a.playlistsCachedAt = a.now()
-		gen := a.libCacheGen
+		gen := a.playlistsCacheGen
 		if a.playlistsEvictTimer != nil {
 			a.playlistsEvictTimer.Stop()
 		}
