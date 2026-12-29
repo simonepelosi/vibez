@@ -70,3 +70,25 @@ func BenchmarkRenderDithered_NRGBA(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDownsample_300x300(b *testing.B) {
+	img := makeBenchNRGBA(300, 300)
+	b.ReportAllocs()
+	for b.Loop() {
+		out := Downsample(img, MaxDecodedArtworkDim)
+		if out.Bounds().Dx() > MaxDecodedArtworkDim {
+			b.Fatalf("unexpected width %d", out.Bounds().Dx())
+		}
+	}
+}
+
+func BenchmarkDownsample_256x256(b *testing.B) {
+	img := makeBenchNRGBA(256, 256)
+	b.ReportAllocs()
+	for b.Loop() {
+		out := Downsample(img, MaxDecodedArtworkDim)
+		if out != img {
+			b.Fatal("expected zero-copy no-op for 256x256 image")
+		}
+	}
+}
