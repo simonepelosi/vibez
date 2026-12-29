@@ -386,7 +386,11 @@ func (p *Player) GetState() (*player.State, error) {
 func (p *Player) Queue() []provider.Track {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.q.tracks()
+	out := make([]provider.Track, len(p.q.entries))
+	for i, e := range p.q.entries {
+		out[i] = e.track
+	}
+	return out
 }
 
 // QueueIndex returns the index of the currently active track in Queue(), or -1 when empty.

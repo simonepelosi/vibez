@@ -210,15 +210,6 @@ func (q *queue) startAt(idx int) {
 	}
 }
 
-// tracks returns a copy of the entries' tracks in queue order.
-func (q *queue) tracks() []provider.Track {
-	out := make([]provider.Track, len(q.entries))
-	for i, e := range q.entries {
-		out[i] = e.track
-	}
-	return out
-}
-
 // previous moves cur to the entry that played before, wrapping only under
 // repeat-all; at the start otherwise cur stays and the track restarts.
 func (q *queue) previous() {
