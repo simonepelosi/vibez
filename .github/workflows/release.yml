@@ -153,17 +153,18 @@ jobs:
               echo "$archive: missing Hardened Runtime flag" >&2
               exit 1
             }
-            # Gatekeeper online notarization check (retry briefly for ticket propagation).
+            # Online notarization check via codesign (spctl --type execute rejects
+            # standalone Mach-O CLI binaries even when properly notarized).
             ok=0
             for attempt in 1 2 3; do
-              if spctl --assess --type execute --verbose=4 "$bin"; then
+              if codesign --verify --strict --check-notarization -R=notarized --verbose=2 "$bin"; then
                 ok=1
                 break
               fi
-              echo "spctl attempt $attempt for $archive failed; retrying in 5s..." >&2
+              echo "codesign notarization check attempt $attempt for $archive failed; retrying in 5s..." >&2
               sleep 5
             done
-            [ "$ok" -eq 1 ] || { echo "$archive: failed Gatekeeper spctl notarization assessment" >&2; exit 1; }
+            [ "$ok" -eq 1 ] || { echo "$archive: failed Apple notarization verification" >&2; exit 1; }
           done
 
       - name: Upload darwin archives
