@@ -680,3 +680,68 @@ func TestView_NoDuplicateHeaderFooterInfoAndSpacedPlaySymbol(t *testing.T) {
 		}
 	}
 }
+
+func TestHeroCardCache_SubSecondPositionQuantization(t *testing.T) {
+	setup := func(dur time.Duration) *Model {
+		m := New(testCfg(), &mockProvider{}, newMockPlayer(), Options{})
+		m.introStep = introDone
+		m.width = 120
+		m.height = 40
+		m.playerState.Playing = true
+		m.playerState.Track = &provider.Track{
+			ID:       "quant-1",
+			Title:    "Digital Love",
+			Artist:   "Daft Punk",
+			Album:    "Discovery",
+			Duration: dur,
+		}
+		return m
+	}
+
+	// Normal 300s track: 250ms ticks within second 85 must reuse the cached hero slice.
+	m := setup(300 * time.Second)
+	m.playerState.Position = 85*time.Second + 100*time.Millisecond
+	raw1, _, _ := m.buildHeroContentCached(116, 7, 2)
+
+	m.playerState.Position = 85*time.Second + 600*time.Millisecond
+	raw2, _, _ := m.buildHeroContentCached(116, 7, 2)
+	if &raw1[0] != &raw2[0] {
+		t.Fatal("expected sub-second tick within same second and bar cell to hit hero card cache")
+	}
+
+	// Verify cached output matches a fresh uncached render byte-for-byte.
+	fresh := setup(300 * time.Second)
+	fresh.playerState.Position = m.playerState.Position
+	rawFresh, _, _ := fresh.buildHeroContentCached(116, 7, 2)
+	if strings.Join(raw2, "\n") != strings.Join(rawFresh, "\n") {
+		t.Fatal("cached hero output diverged from uncached render")
+	}
+
+	// Whole-second change must invalidate cache and update displayed timestamp.
+	m.playerState.Position = 86 * time.Second
+	raw3, _, _ := m.buildHeroContentCached(116, 7, 2)
+	if &raw3[0] == &raw1[0] {
+		t.Fatal("expected whole-second change to invalidate hero card cache")
+	}
+	if !strings.Contains(ansi.Strip(strings.Join(raw3, "\n")), "1:26") {
+		t.Fatalf("expected updated timestamp 1:26 in hero output, got:\n%s", ansi.Strip(strings.Join(raw3, "\n")))
+	}
+
+	// Short 10s track: progress bar advances ~6.4 cells per second, so a 250ms
+	// sub-second tick crosses a bar cell boundary and must invalidate the cache.
+	shortM := setup(10 * time.Second)
+	shortM.playerState.Position = 2 * time.Second
+	s1, _, _ := shortM.buildHeroContentCached(116, 7, 2)
+
+	shortM.playerState.Position = 2*time.Second + 250*time.Millisecond
+	s2, _, _ := shortM.buildHeroContentCached(116, 7, 2)
+	if &s2[0] == &s1[0] {
+		t.Fatal("expected mid-second progress cell advance on short track to invalidate cache")
+	}
+	shortFresh := setup(10 * time.Second)
+	shortFresh.playerState.Position = shortM.playerState.Position
+	sFresh, _, _ := shortFresh.buildHeroContentCached(116, 7, 2)
+	if strings.Join(s2, "\n") != strings.Join(sFresh, "\n") {
+		t.Fatal("short-track hero render diverged from uncached render")
+	}
+}
