@@ -114,3 +114,11 @@ type QueueRestorer interface {
 	// position. Nothing is streamed until Play.
 	RestoreQueue(q QueueSnapshot) error
 }
+
+// PositionPollController is optionally implemented by players that poll their
+// audio sink for playback position. Enabling high-frequency mode tightens the
+// poll cadence (for example while synced lyrics are open) and disabling it
+// restores the lower-overhead default cadence.
+type PositionPollController interface {
+	SetHighFreqPosition(enabled bool)
+}

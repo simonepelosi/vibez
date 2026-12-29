@@ -345,3 +345,71 @@ func TestBroadcastConcurrentSendUnsubscribeAndTrackIsolation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func BenchmarkBroadcastSend(b *testing.B) {
+	var bc Broadcast
+	defer bc.Close()
+	// Mirror typical active subscribers: TUI, MPRIS, Discord, Last.fm, Notify, PlayActivity.
+	const numSubs = 6
+	done := make(chan struct{})
+	var drainWg sync.WaitGroup
+	for range numSubs {
+		ch := bc.Subscribe()
+		drainWg.Go(func() {
+			for {
+				select {
+				case _, ok := <-ch:
+					if !ok {
+						return
+					}
+				case <-done:
+					return
+				}
+			}
+		})
+	}
+	defer func() {
+		close(done)
+		bc.Close()
+		drainWg.Wait()
+	}()
+
+	s := State{
+		Playing:  true,
+		Position: 42 * time.Second,
+		Volume:   0.8,
+		Bitrate:  256,
+		Track: &provider.Track{
+			ID:            "bench-track-1",
+			Title:         "Digital Love",
+			Artist:        "Daft Punk",
+			Album:         "Discovery",
+			Genres:        []string{"Electronic", "House"},
+			AudioVariants: []string{"lossless", "alac"},
+		},
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		bc.Send(s)
+	}
+}
+
+func BenchmarkBroadcastSend_NoSubscribers(b *testing.B) {
+	var bc Broadcast
+	s := State{
+		Playing:  true,
+		Position: 42 * time.Second,
+		Track: &provider.Track{
+			ID:            "bench-track-1",
+			Title:         "Digital Love",
+			Genres:        []string{"Electronic"},
+			AudioVariants: []string{"lossless"},
+		},
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		bc.Send(s)
+	}
+}
