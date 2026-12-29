@@ -605,3 +605,47 @@ func TestSeekRightAfterPlayURI(t *testing.T) {
 		t.Errorf("position = %v, want about 20s", pos)
 	}
 }
+
+func TestEmbeddedEQProbe_FlatBypassAndActiveDSP(t *testing.T) {
+	// Flat gains must bypass DSP completely without modifying PCM samples.
+	if changed := runEmbeddedEQProbe(make([]float64, 10), 10); changed {
+		t.Fatal("flat EQ modified PCM samples, expected lossless bypass")
+	}
+
+	// Active gains must process PCM samples through the biquad bank.
+	active := []float64{6, 0, 0, 0, -4, 0, 0, 3, 0, 0}
+	if changed := runEmbeddedEQProbe(active, 1); !changed {
+		t.Fatal("active EQ did not modify PCM samples")
+	}
+
+	// Non-finite gains with all other bands flat must stay bypassed.
+	nonFinite := []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, 0, 0, 0, 0, 0, 0}
+	if changed := runEmbeddedEQProbe(nonFinite, 10); changed {
+		t.Fatal("non-finite-only EQ modified PCM samples, expected bypass")
+	}
+
+	// Turning EQ flat and re-enabling later must not leak stale biquad delay state.
+	if peak := runEmbeddedEQFlatResetPeak(); peak != 0 {
+		t.Fatalf("stale biquad state leaked after flat->active transition: peak = %d, want 0", peak)
+	}
+}
+
+func BenchmarkEmbeddedEQProbe_Flat(b *testing.B) {
+	flat := make([]float64, 10)
+	b.ReportAllocs()
+	for b.Loop() {
+		if runEmbeddedEQProbe(flat, 1000) {
+			b.Fatal("flat EQ unexpectedly modified samples")
+		}
+	}
+}
+
+func BenchmarkEmbeddedEQProbe_Active3Bands(b *testing.B) {
+	gains := []float64{6, 0, 0, 0, -4, 0, 0, 3, 0, 0}
+	b.ReportAllocs()
+	for b.Loop() {
+		if !runEmbeddedEQProbe(gains, 100) {
+			b.Fatal("active EQ did not modify samples")
+		}
+	}
+}

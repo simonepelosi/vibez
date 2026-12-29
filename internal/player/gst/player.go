@@ -80,8 +80,32 @@ typedef struct {
     guint32 eq_ver;
     guint32 eq_seen;
     gint eq_rate;
+    gint eq_active;     // atomic bool: 0 = flat EQ lock-free bypass, 1 = active
+    gint cap_rate;      // cached audio caps from GST_EVENT_CAPS
+    gint cap_channels;
+    gboolean cap_s16;
+    gboolean cap_f32;
+    int active_bands[VIBEZ_EQ_BANDS];
+    int n_active_bands;
     VibezBiquad eq_bank[VIBEZ_EQ_BANDS];
 } VibezGstState;
+
+static void vibez_parse_audio_caps(GstCaps* caps, gint* rate, gint* channels, gboolean* is_s16, gboolean* is_f32) {
+    *rate = 0;
+    *channels = 0;
+    *is_s16 = FALSE;
+    *is_f32 = FALSE;
+    if (!caps || gst_caps_get_size(caps) == 0) return;
+    GstStructure* s = gst_caps_get_structure(caps, 0);
+    if (!s) return;
+    gst_structure_get_int(s, "rate", rate);
+    gst_structure_get_int(s, "channels", channels);
+    const gchar* fmt = gst_structure_get_string(s, "format");
+    if (fmt) {
+        if (strcmp(fmt, "S16LE") == 0) *is_s16 = TRUE;
+        else if (strcmp(fmt, "F32LE") == 0) *is_f32 = TRUE;
+    }
+}
 
 // ── Embedded GstElement: vibez_aac_parse ────────────────────────────────────
 // Parses ADTS AAC frames into raw AAC frames with codec_data (AudioSpecificConfig)
@@ -706,6 +730,24 @@ static GstPadProbeReturn on_filter_event(GstPad* pad, GstPadProbeInfo* info, gpo
         g_mutex_lock(&st->mu);
         st->trim_cur = st->trim_next;
         st->trim_next = FALSE;
+        st->cap_rate = 0;
+        st->cap_channels = 0;
+        st->cap_s16 = FALSE;
+        st->cap_f32 = FALSE;
+        g_mutex_unlock(&st->mu);
+        return GST_PAD_PROBE_OK;
+    }
+    if (GST_EVENT_TYPE(ev) == GST_EVENT_CAPS) {
+        GstCaps* caps = NULL;
+        gst_event_parse_caps(ev, &caps);
+        gint rate = 0, channels = 0;
+        gboolean is_s16 = FALSE, is_f32 = FALSE;
+        vibez_parse_audio_caps(caps, &rate, &channels, &is_s16, &is_f32);
+        g_mutex_lock(&st->mu);
+        st->cap_rate = rate;
+        st->cap_channels = channels;
+        st->cap_s16 = is_s16;
+        st->cap_f32 = is_f32;
         g_mutex_unlock(&st->mu);
         return GST_PAD_PROBE_OK;
     }
@@ -723,16 +765,15 @@ static GstPadProbeReturn on_filter_event(GstPad* pad, GstPadProbeInfo* info, gpo
         g_mutex_unlock(&st->mu);
         return GST_PAD_PROBE_OK;
     }
-    gint rate = 0;
-    GstCaps* caps = gst_pad_get_current_caps(pad);
-    if (caps) {
-        if (gst_caps_get_size(caps) > 0) {
-            GstStructure* s = gst_caps_get_structure(caps, 0);
-            if (s) {
-                gst_structure_get_int(s, "rate", &rate);
-            }
+    gint rate = st->cap_rate;
+    if (rate <= 0) {
+        GstCaps* caps = gst_pad_get_current_caps(pad);
+        if (caps) {
+            gint ch = 0;
+            gboolean s16 = FALSE, f32 = FALSE;
+            vibez_parse_audio_caps(caps, &rate, &ch, &s16, &f32);
+            gst_caps_unref(caps);
         }
-        gst_caps_unref(caps);
     }
     if (seg->format != GST_FORMAT_TIME || rate <= 0) {
         g_mutex_unlock(&st->mu);
@@ -859,46 +900,47 @@ static int vibez_gst_has_aac_decoder(void) {
 // gstreamer1.0-plugins-good's equalizer-10bands is not installed.
 static GstPadProbeReturn on_filter_buffer(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
     VibezGstState* st = (VibezGstState*)user_data;
+    if (!st || !g_atomic_int_get(&st->eq_active)) {
+        return GST_PAD_PROBE_OK;
+    }
     GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
     if (!buf) return GST_PAD_PROBE_OK;
 
-    gint rate = 0, channels = 0;
-    gboolean is_s16 = FALSE, is_f32 = FALSE;
-    GstCaps* caps = gst_pad_get_current_caps(pad);
-    if (caps) {
-        if (gst_caps_get_size(caps) > 0) {
-            GstStructure* s = gst_caps_get_structure(caps, 0);
-            if (s) {
-                gst_structure_get_int(s, "rate", &rate);
-                gst_structure_get_int(s, "channels", &channels);
-                const gchar* fmt = gst_structure_get_string(s, "format");
-                if (fmt) {
-                    if (strcmp(fmt, "S16LE") == 0) is_s16 = TRUE;
-                    else if (strcmp(fmt, "F32LE") == 0) is_f32 = TRUE;
-                }
-            }
-        }
-        gst_caps_unref(caps);
-    }
-    if (rate <= 0 || channels <= 0 || channels > 2 || (!is_s16 && !is_f32))
-        return GST_PAD_PROBE_OK;
-
     g_mutex_lock(&st->mu);
+    gint rate = st->cap_rate;
+    gint channels = st->cap_channels;
+    gboolean is_s16 = st->cap_s16;
+    gboolean is_f32 = st->cap_f32;
+    if (rate <= 0 && pad) {
+        GstCaps* caps = gst_pad_get_current_caps(pad);
+        if (caps) {
+            vibez_parse_audio_caps(caps, &rate, &channels, &is_s16, &is_f32);
+            gst_caps_unref(caps);
+            st->cap_rate = rate;
+            st->cap_channels = channels;
+            st->cap_s16 = is_s16;
+            st->cap_f32 = is_f32;
+        }
+    }
+    if (rate <= 0 || channels <= 0 || channels > 2 || (!is_s16 && !is_f32)) {
+        g_mutex_unlock(&st->mu);
+        return GST_PAD_PROBE_OK;
+    }
+
     if (st->eq_ver != st->eq_seen || st->eq_rate != rate) {
+        int n_active = 0;
         for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
             vibez_biquad_design(&st->eq_bank[b], (double)rate, vibez_eq_freqs[b], st->eq_gains[b]);
+            if (st->eq_bank[b].active) {
+                st->active_bands[n_active++] = b;
+            }
         }
+        st->n_active_bands = n_active;
         st->eq_seen = st->eq_ver;
         st->eq_rate = rate;
     }
-    gboolean any_active = FALSE;
-    for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
-        if (st->eq_bank[b].active) {
-            any_active = TRUE;
-            break;
-        }
-    }
-    if (!any_active) {
+    int n_active = st->n_active_bands;
+    if (n_active == 0) {
         g_mutex_unlock(&st->mu);
         return GST_PAD_PROBE_OK;
     }
@@ -913,8 +955,8 @@ static GstPadProbeReturn on_filter_buffer(GstPad* pad, GstPadProbeInfo* info, gp
             for (size_t f = 0; f < frames; f++) {
                 for (int c = 0; c < channels; c++) {
                     double x = (double)samples[f * (size_t)channels + (size_t)c];
-                    for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
-                        if (st->eq_bank[b].active) x = vibez_biquad_run(&st->eq_bank[b], x, c);
+                    for (int bi = 0; bi < n_active; bi++) {
+                        x = vibez_biquad_run(&st->eq_bank[st->active_bands[bi]], x, c);
                     }
                     if (!isfinite(x)) x = 0.0;
                     if (x > 32767.0) x = 32767.0;
@@ -929,8 +971,8 @@ static GstPadProbeReturn on_filter_buffer(GstPad* pad, GstPadProbeInfo* info, gp
                 for (int c = 0; c < channels; c++) {
                     double x = (double)samples[f * (size_t)channels + (size_t)c];
                     if (!isfinite(x)) x = 0.0;
-                    for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
-                        if (st->eq_bank[b].active) x = vibez_biquad_run(&st->eq_bank[b], x, c);
+                    for (int bi = 0; bi < n_active; bi++) {
+                        x = vibez_biquad_run(&st->eq_bank[st->active_bands[bi]], x, c);
                     }
                     if (!isfinite(x)) x = 0.0;
                     if (x > 1.0) x = 1.0;
@@ -1048,12 +1090,32 @@ static GstElement* vibez_gst_new(GstElement** eqOut, VibezGstState* st) {
 
 static void vibez_gst_set_eq_band(GstElement* eq, VibezGstState* st, gint idx, gdouble gain) {
     if (idx < 0 || idx >= VIBEZ_EQ_BANDS) return;
+    if (!isfinite(gain)) gain = 0.0;
     if (gain < -24.0) gain = -24.0;
     if (gain > 12.0) gain = 12.0;
     if (st) {
         g_mutex_lock(&st->mu);
         st->eq_gains[idx] = gain;
         st->eq_ver++;
+        gint any = 0;
+        for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
+            if (isfinite(st->eq_gains[b]) && fabs(st->eq_gains[b]) >= 0.01) {
+                any = 1;
+                break;
+            }
+        }
+        if (!any) {
+            // Clear biquad delay lines immediately because the flat-EQ bypass
+            // skips on_filter_buffer, so stale filter state would otherwise
+            // ring when any band is re-enabled later.
+            for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
+                st->eq_bank[b].active = FALSE;
+                st->eq_bank[b].z1[0] = st->eq_bank[b].z1[1] = 0.0;
+                st->eq_bank[b].z2[0] = st->eq_bank[b].z2[1] = 0.0;
+            }
+            st->n_active_bands = 0;
+        }
+        g_atomic_int_set(&st->eq_active, any);
         g_mutex_unlock(&st->mu);
     }
     if (eq) {
@@ -1061,6 +1123,145 @@ static void vibez_gst_set_eq_band(GstElement* eq, VibezGstState* st, gint idx, g
         g_snprintf(prop, sizeof(prop), "band%d", idx);
         g_object_set(G_OBJECT(eq), prop, gain, NULL);
     }
+}
+
+// vibez_gst_run_eq_probe drives on_filter_event(CAPS) and on_filter_buffer on a
+// real GstPad + 1024-frame S16LE stereo GstBuffer for testing and benchmarking.
+// Returns non-zero if any output sample changed relative to input.
+static int vibez_gst_run_eq_probe(const double* gains, int num_gains, int iters) {
+    vibez_gst_init();
+    VibezGstState* st = vibez_gst_state_new();
+    for (int i = 0; i < num_gains && i < VIBEZ_EQ_BANDS; i++) {
+        vibez_gst_set_eq_band(NULL, st, i, gains[i]);
+    }
+    GstPad* pad = gst_pad_new("sink", GST_PAD_SINK);
+    GstCaps* caps = gst_caps_new_simple("audio/x-raw",
+        "format", G_TYPE_STRING, "S16LE",
+        "rate", G_TYPE_INT, 44100,
+        "channels", G_TYPE_INT, 2,
+        NULL);
+    gst_pad_set_active(pad, TRUE);
+    GstEvent* caps_ev = gst_event_new_caps(caps);
+    GstPadProbeInfo ev_info = {0};
+    ev_info.type = GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM;
+    ev_info.data = caps_ev;
+    on_filter_event(pad, &ev_info, st);
+    // Also attach sticky caps to pad so fallback gst_pad_get_current_caps works too.
+    gst_pad_store_sticky_event(pad, caps_ev);
+    gst_event_unref(caps_ev);
+    gst_caps_unref(caps);
+
+    const size_t nbytes = 1024 * 2 * sizeof(gint16);
+    GstBuffer* buf = gst_buffer_new_allocate(NULL, nbytes, NULL);
+    GstMapInfo map;
+    if (gst_buffer_map(buf, &map, GST_MAP_WRITE)) {
+        gint16* s = (gint16*)map.data;
+        for (size_t i = 0; i < 2048; i++) {
+            s[i] = (gint16)((i % 2 == 0) ? 1000 : -1000);
+        }
+        gst_buffer_unmap(buf, &map);
+    }
+
+    GstPadProbeInfo buf_info = {0};
+    buf_info.type = GST_PAD_PROBE_TYPE_BUFFER;
+    buf_info.data = buf;
+    for (int i = 0; i < iters; i++) {
+        on_filter_buffer(pad, &buf_info, st);
+    }
+
+    int changed = 0;
+    buf = (GstBuffer*)buf_info.data;
+    if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
+        const gint16* s = (const gint16*)map.data;
+        for (size_t i = 0; i < 2048; i++) {
+            gint16 orig = (gint16)((i % 2 == 0) ? 1000 : -1000);
+            if (s[i] != orig) {
+                changed = 1;
+                break;
+            }
+        }
+        gst_buffer_unmap(buf, &map);
+    }
+
+    gst_buffer_unref(buf);
+    gst_object_unref(pad);
+    vibez_gst_state_free(st);
+    return changed;
+}
+
+// vibez_gst_test_eq_flat_reset_peak drives a 60 Hz tone through active EQ,
+// flattens all bands, re-enables EQ, and feeds silence; returns peak abs sample.
+static int vibez_gst_test_eq_flat_reset_peak(void) {
+    vibez_gst_init();
+    VibezGstState* st = vibez_gst_state_new();
+    GstPad* pad = gst_pad_new("sink", GST_PAD_SINK);
+    GstCaps* caps = gst_caps_new_simple("audio/x-raw",
+        "format", G_TYPE_STRING, "S16LE",
+        "rate", G_TYPE_INT, 44100,
+        "channels", G_TYPE_INT, 2,
+        NULL);
+    gst_pad_set_active(pad, TRUE);
+    GstEvent* caps_ev = gst_event_new_caps(caps);
+    GstPadProbeInfo ev_info = {0};
+    ev_info.type = GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM;
+    ev_info.data = caps_ev;
+    on_filter_event(pad, &ev_info, st);
+    gst_pad_store_sticky_event(pad, caps_ev);
+    gst_event_unref(caps_ev);
+    gst_caps_unref(caps);
+
+    // 1. Prime biquad delay lines with a 60 Hz tone and +6 dB on two low bands.
+    vibez_gst_set_eq_band(NULL, st, 0, 6.0);
+    vibez_gst_set_eq_band(NULL, st, 1, 6.0);
+    const size_t frames = 1024;
+    const size_t nbytes = frames * 2 * sizeof(gint16);
+    GstBuffer* tone = gst_buffer_new_allocate(NULL, nbytes, NULL);
+    GstMapInfo map;
+    if (gst_buffer_map(tone, &map, GST_MAP_WRITE)) {
+        gint16* s = (gint16*)map.data;
+        for (size_t f = 0; f < frames; f++) {
+            gint16 v = (gint16)(20000.0 * sin(2.0 * 3.14159265358979323846 * 60.0 * (double)f / 44100.0));
+            s[f * 2] = v;
+            s[f * 2 + 1] = v;
+        }
+        gst_buffer_unmap(tone, &map);
+    }
+    GstPadProbeInfo info = {0};
+    info.type = GST_PAD_PROBE_TYPE_BUFFER;
+    info.data = tone;
+    on_filter_buffer(pad, &info, st);
+    gst_buffer_unref((GstBuffer*)info.data);
+
+    // 2. Flatten EQ, pass a buffer through bypass, then re-enable +6 dB.
+    for (int b = 0; b < VIBEZ_EQ_BANDS; b++) {
+        vibez_gst_set_eq_band(NULL, st, b, 0.0);
+    }
+    GstBuffer* silence = gst_buffer_new_allocate(NULL, nbytes, NULL);
+    if (gst_buffer_map(silence, &map, GST_MAP_WRITE)) {
+        memset(map.data, 0, map.size);
+        gst_buffer_unmap(silence, &map);
+    }
+    info.data = silence;
+    on_filter_buffer(pad, &info, st);
+
+    vibez_gst_set_eq_band(NULL, st, 0, 6.0);
+    vibez_gst_set_eq_band(NULL, st, 1, 6.0);
+    on_filter_buffer(pad, &info, st);
+
+    int peak = 0;
+    GstBuffer* out = (GstBuffer*)info.data;
+    if (gst_buffer_map(out, &map, GST_MAP_READ)) {
+        const gint16* s = (const gint16*)map.data;
+        for (size_t i = 0; i < frames * 2; i++) {
+            int a = abs((int)s[i]);
+            if (a > peak) peak = a;
+        }
+        gst_buffer_unmap(out, &map);
+    }
+    gst_buffer_unref(out);
+    gst_object_unref(pad);
+    vibez_gst_state_free(st);
+    return peak;
 }
 
 static void vibez_gst_set_uri(GstElement* p, VibezGstState* st, const char* uri) {
@@ -1270,6 +1471,18 @@ func getElementRank(name string) int {
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
 	return int(C.vibez_gst_get_element_rank(cs))
+}
+
+func runEmbeddedEQProbe(gains []float64, iters int) bool {
+	var cGains [10]C.double
+	for i := range min(len(gains), len(cGains)) {
+		cGains[i] = C.double(gains[i])
+	}
+	return C.vibez_gst_run_eq_probe(&cGains[0], C.int(len(cGains)), C.int(iters)) != 0
+}
+
+func runEmbeddedEQFlatResetPeak() int {
+	return int(C.vibez_gst_test_eq_flat_reset_peak())
 }
 
 func hasElement(name string) bool {
