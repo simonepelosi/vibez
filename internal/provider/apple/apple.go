@@ -39,6 +39,9 @@ const (
 	defaultRetryBaseDelay  = 250 * time.Millisecond
 	maxRetryAfter          = 10 * time.Second
 	defaultLibraryCacheTTL = 2 * time.Minute
+	// defaultArtworkSize matches internal/tui/art.MaxDecodedArtworkDim (256) so
+	// Apple's CDN delivers 256x256 covers directly without client-side downsampling.
+	defaultArtworkSize = 256
 )
 
 // resolveURL turns an endpoint into the URL to request. A relative endpoint
@@ -730,7 +733,7 @@ func toTrack(s songResource) provider.Track {
 		Artist:               provider.Clean(s.Attributes.ArtistName),
 		Album:                provider.Clean(s.Attributes.AlbumName),
 		Duration:             time.Duration(s.Attributes.DurationMs) * time.Millisecond,
-		ArtworkURL:           s.Attributes.Artwork.formatted(300),
+		ArtworkURL:           s.Attributes.Artwork.formatted(defaultArtworkSize),
 		PreviewURL:           preview,
 		Genres:               provider.CleanAll(slices.Clone(s.Attributes.GenreNames)),
 		DiscNumber:           s.Attributes.DiscNumber,
@@ -836,7 +839,7 @@ func toAlbum(r albumResource) provider.Album {
 		ID:          r.ID,
 		Title:       provider.Clean(r.Attributes.Name),
 		Artist:      provider.Clean(r.Attributes.ArtistName),
-		ArtworkURL:  r.Attributes.Artwork.formatted(300),
+		ArtworkURL:  r.Attributes.Artwork.formatted(defaultArtworkSize),
 		TrackCount:  r.Attributes.TrackCount,
 		ReleaseDate: provider.Clean(r.Attributes.ReleaseDate),
 	}
@@ -850,7 +853,7 @@ func toPlaylist(r playlistResource) provider.Playlist {
 	return provider.Playlist{
 		ID:         r.ID,
 		Name:       provider.Clean(r.Attributes.Name),
-		ArtworkURL: r.Attributes.Artwork.formatted(300),
+		ArtworkURL: r.Attributes.Artwork.formatted(defaultArtworkSize),
 		TrackCount: r.Attributes.TrackCount,
 	}
 }
