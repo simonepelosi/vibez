@@ -658,6 +658,9 @@ func (m *Model) restoreAudioSettings() []tea.Cmd {
 			return p.SetVolume(v)
 		}))
 		m.appendLog(fmt.Sprintf("[vol] restored %.0f%% from config", v*100))
+	} else if st, err := m.player.GetState(); err == nil && st != nil {
+		// An idle player sends no state, so ask for its starting volume.
+		m.playerState.Volume = st.Volume
 	}
 	if eqBands := m.cfg.GetEQBands(); len(eqBands) > 0 {
 		bands := configEQBandsToPlayer(eqBands)

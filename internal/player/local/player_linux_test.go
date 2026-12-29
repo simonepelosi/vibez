@@ -3,6 +3,7 @@
 package local
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -159,5 +160,32 @@ func TestLinuxCloseClosesSubscriptions(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for closed subscription channel")
+	}
+}
+
+func TestLinuxVolumeIsReported(t *testing.T) {
+	p := newWithEngine(&fakeGST{})
+	defer func() { _ = p.Close() }()
+	if st, _ := p.GetState(); st.Volume != 1 {
+		t.Errorf("starting volume = %v, want 1", st.Volume)
+	}
+	states := p.Subscribe()
+	for _, tc := range []struct{ set, want float64 }{
+		{0.65, 0.65}, {0, 0}, {-1, 0}, {2, 1}, {math.NaN(), 0},
+	} {
+		if err := p.SetVolume(tc.set); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case st := <-states:
+			if st.Volume != tc.want {
+				t.Errorf("SetVolume(%v) sent %v, want %v", tc.set, st.Volume, tc.want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("SetVolume(%v) sent no state", tc.set)
+		}
+		if st, _ := p.GetState(); st.Volume != tc.want {
+			t.Errorf("after SetVolume(%v) state = %v, want %v", tc.set, st.Volume, tc.want)
+		}
 	}
 }
