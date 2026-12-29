@@ -209,6 +209,7 @@ type songRatingMsg struct {
 type tickMsg time.Time
 type errTickMsg struct{ gen uint64 }
 type glowTickMsg time.Time
+type glowSlowTickMsg struct{ gen uint64 }
 type introTickMsg time.Time
 type memTickMsg struct{ stats string }
 type errMsg struct{ err error }
@@ -485,6 +486,8 @@ type Model struct {
 	// Animation
 	glowStep    int
 	glowRunning bool
+	glowSlow    bool   // true when active glow loop is throttled to 1 Hz while blurred
+	glowGen     uint64 // invalidates stale 1 Hz timers on refocus
 	highFreqPos bool
 	introStep   int    // introDone (-1) when complete
 	initStatus  string // status text shown on the loading screen
@@ -713,8 +716,17 @@ func (m *Model) ensureErrTick(cmds *[]tea.Cmd) {
 	}
 }
 
+const (
+	glowTickInterval        = 100 * time.Millisecond
+	glowTickBlurredInterval = time.Second
+)
+
 func glowTick() tea.Cmd {
-	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg { return glowTickMsg(t) })
+	return tea.Tick(glowTickInterval, func(t time.Time) tea.Msg { return glowTickMsg(t) })
+}
+
+func glowSlowTick(gen uint64) tea.Cmd {
+	return tea.Tick(glowTickBlurredInterval, func(time.Time) tea.Msg { return glowSlowTickMsg{gen: gen} })
 }
 
 func (m *Model) shouldGlow() bool {
@@ -724,11 +736,38 @@ func (m *Model) shouldGlow() bool {
 	return m.playerState.Playing && !m.cfg.GetReducedMotion()
 }
 
+func (m *Model) scheduleGlowTick() tea.Cmd {
+	if m.blurred {
+		m.glowGen++
+		m.glowSlow = true
+		return glowSlowTick(m.glowGen)
+	}
+	m.glowSlow = false
+	return glowTick()
+}
+
 func (m *Model) ensureGlow(cmds *[]tea.Cmd) {
 	if !m.glowRunning && m.shouldGlow() {
 		m.glowRunning = true
-		*cmds = append(*cmds, glowTick())
+		*cmds = append(*cmds, m.scheduleGlowTick())
 	}
+}
+
+// resumeFastGlow restores the 10 Hz glow tick immediately upon regaining focus,
+// invalidating any in-flight 1 Hz blurred timer so two loops never overlap.
+func (m *Model) resumeFastGlow(cmds *[]tea.Cmd) {
+	if m.glowSlow {
+		m.glowGen++
+		m.glowSlow = false
+		if m.shouldGlow() {
+			m.glowRunning = true
+			*cmds = append(*cmds, glowTick())
+		} else {
+			m.glowRunning = false
+		}
+		return
+	}
+	m.ensureGlow(cmds)
 }
 
 func introTick() tea.Cmd {
@@ -823,9 +862,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.glowStep++
 		if m.shouldGlow() {
 			m.glowRunning = true
-			cmds = append(cmds, glowTick())
+			cmds = append(cmds, m.scheduleGlowTick())
 		} else {
 			m.glowRunning = false
+			m.glowSlow = false
+		}
+
+	case glowSlowTickMsg:
+		if msg.gen != m.glowGen {
+			break
+		}
+		m.glowStep++
+		if m.shouldGlow() {
+			m.glowRunning = true
+			cmds = append(cmds, m.scheduleGlowTick())
+		} else {
+			m.glowRunning = false
+			m.glowSlow = false
 		}
 
 	case introTickMsg:
@@ -1815,7 +1868,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case tea.PasteMsg:
+		wasBlurred := m.blurred
 		m.clearFocusClick()
+		if wasBlurred {
+			m.resumeFastGlow(&cmds)
+		}
 		cmd := m.handlePaste(msg.Content)
 		cmds = append(cmds, cmd)
 
@@ -1825,19 +1882,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.suppressNextFocus = false
 
 	case tea.FocusMsg:
+		wasBlurred := m.blurred
 		m.blurred = false
 		if m.suppressNextFocus {
 			m.suppressNextFocus = false
 		} else {
 			m.focusedAt = time.Now()
 		}
+		if wasBlurred {
+			m.resumeFastGlow(&cmds)
+		}
 
 	case tea.MouseMsg:
+		wasBlurred := m.blurred
 		cmd := m.handleMouse(msg)
+		if wasBlurred && !m.blurred {
+			m.resumeFastGlow(&cmds)
+		}
 		cmds = append(cmds, cmd)
 
 	case tea.KeyPressMsg:
+		wasBlurred := m.blurred
 		m.clearFocusClick()
+		if wasBlurred {
+			m.resumeFastGlow(&cmds)
+		}
 		cmd := m.handleKey(msg)
 		cmds = append(cmds, cmd)
 

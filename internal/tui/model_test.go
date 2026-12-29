@@ -5484,6 +5484,84 @@ func TestDropQueueAfter_KeepsEntireLargeBatchBlocked(t *testing.T) {
 	}
 }
 
+func TestModel_GlowTickThrottledWhenBlurred(t *testing.T) {
+	m := newModel(nil)
+	m.introStep = introDone
+	m.width = 120
+	m.height = 40
+	m.playerState.Playing = true
+	m.glowRunning = true
+
+	// Blurring keeps animations alive (for visible side-by-side / second-monitor
+	// windows) but switches the active loop from 10 Hz to 1 Hz on the next tick.
+	_, _ = m.Update(tea.BlurMsg{})
+	if !m.shouldGlow() {
+		t.Fatal("expected shouldGlow=true while playing even when blurred (throttled to 1 Hz)")
+	}
+	_, slowCmd := m.Update(glowTickMsg(time.Now()))
+	if slowCmd == nil || !m.glowRunning || !m.glowSlow {
+		t.Fatalf("expected 1 Hz slow glow loop while blurred, got cmd=%v running=%v slow=%v", slowCmd, m.glowRunning, m.glowSlow)
+	}
+	slowGen := m.glowGen
+
+	// Slow ticks continue advancing glowStep at 1 Hz while blurred.
+	stepBefore := m.glowStep
+	_, nextSlowCmd := m.Update(glowSlowTickMsg{gen: slowGen})
+	if nextSlowCmd == nil || !m.glowRunning || !m.glowSlow || m.glowStep != stepBefore+1 {
+		t.Fatalf("expected glowSlowTickMsg to advance glowStep at 1 Hz (cmd=%v running=%v slow=%v step %d->%d)",
+			nextSlowCmd, m.glowRunning, m.glowSlow, stepBefore, m.glowStep)
+	}
+	activeSlowGen := m.glowGen
+
+	// Mouse wheel while blurred must not unblur or switch back to 10 Hz.
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp, X: 5, Y: 0})
+	if !m.blurred || !m.glowSlow {
+		t.Fatalf("wheel while blurred should keep 1 Hz mode (blurred=%v glowSlow=%v)", m.blurred, m.glowSlow)
+	}
+
+	// FocusMsg immediately restores 10 Hz and invalidates the pending 1 Hz timer.
+	_, focusCmd := m.Update(tea.FocusMsg{})
+	if focusCmd == nil || !m.glowRunning || m.glowSlow {
+		t.Fatalf("expected FocusMsg to restore 10 Hz glowTick, got cmd=%v running=%v slow=%v", focusCmd, m.glowRunning, m.glowSlow)
+	}
+
+	// Stale in-flight glowSlowTickMsg from before refocus must be ignored.
+	stepAfterFocus := m.glowStep
+	_, staleCmd := m.Update(glowSlowTickMsg{gen: activeSlowGen})
+	if staleCmd != nil || m.glowStep != stepAfterFocus {
+		t.Fatalf("stale glowSlowTickMsg was not ignored (cmd=%v step %d->%d)", staleCmd, stepAfterFocus, m.glowStep)
+	}
+
+	// Blur followed immediately by Focus before entering slow mode must not spawn a duplicate tick.
+	_, _ = m.Update(tea.BlurMsg{})
+	_, dupCmd := m.Update(tea.FocusMsg{})
+	if dupCmd != nil {
+		t.Fatalf("expected no duplicate glowTick when already running at 10 Hz, got %v", dupCmd)
+	}
+
+	// Missing FocusMsg: key press, paste, or focusing left click must all restore 10 Hz.
+	for _, tc := range []struct {
+		name string
+		msg  tea.Msg
+	}{
+		{name: "key", msg: tea.KeyPressMsg{Code: 'x', Text: "x"}},
+		{name: "paste", msg: tea.PasteMsg{Content: "abc"}},
+		{name: "focus-click", msg: tea.MouseClickMsg{Button: tea.MouseLeft, X: 1, Y: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _ = m.Update(tea.BlurMsg{})
+			_, _ = m.Update(glowTickMsg(time.Now()))
+			if !m.glowSlow {
+				t.Fatal("expected glowSlow=true before recovery input")
+			}
+			_, cmd := m.Update(tc.msg)
+			if m.glowSlow || !m.glowRunning || cmd == nil {
+				t.Fatalf("%s did not restore 10 Hz glowTick (slow=%v running=%v cmd=%v)", tc.name, m.glowSlow, m.glowRunning, cmd)
+			}
+		})
+	}
+}
+
 func TestArtworkLRU_ReusesDecodedImageAcrossTracksAndEvictsOldest(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
