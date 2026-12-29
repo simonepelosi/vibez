@@ -156,6 +156,15 @@ gh attestation verify vibez_linux_amd64.tar.gz --repo simonepelosi/vibez
 
 Every release archive and `checksums.txt` itself are attested, starting with v2.2.2. The command exits non-zero if the file was modified or did not come from a vibez release build.
 
+On macOS, official release binaries are also code-signed (Developer ID Application + Hardened Runtime) and notarized with Apple. After extracting `vibez`, you can verify its signature and Gatekeeper notarization status directly:
+
+```sh
+codesign --verify --strict --verbose=2 ./vibez
+spctl --assess --type execute --verbose=4 ./vibez
+```
+
+Because `vibez` ships as a standalone CLI binary inside a `.tar.gz` archive (not a `.app` bundle or `.dmg`), Apple's notarization ticket is verified online by Gatekeeper rather than stapled to the executable; `spctl` prints `accepted` and `source=Notarized Developer ID` when online.
+
 ### From source
 
 Prebuilt release binaries fetch short-lived Apple developer tokens automatically from the [token broker](worker/README.md), so end users do **not** need an Apple Developer account. When building from source yourself:
