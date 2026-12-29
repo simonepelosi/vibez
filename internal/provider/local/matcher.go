@@ -64,13 +64,26 @@ type metaKey struct {
 	title  string
 }
 
+type matchEntry struct {
+	localPath   string
+	localFormat string
+	normTitle   string
+	normArtist  string
+	normAlbum   string
+	duration    time.Duration
+	trackNumber int
+	discNumber  int
+	nextISRC    int32 // index into Matcher.entries for next track with same ISRC, or -1
+	nextMeta    int32 // index into Matcher.entries for next track with same metaKey, or -1
+}
+
 // Matcher indexes lossless audio files in a local music directory for hybrid
 // playback substitution.
 type Matcher struct {
-	dir    string
-	count  int
-	byISRC map[string][]provider.Track
-	byMeta map[metaKey][]provider.Track
+	dir     string
+	entries []matchEntry
+	byISRC  map[string]int32
+	byMeta  map[metaKey]int32
 }
 
 // NewMatcher scans dir for playable lossless audio files (.flac, .wav, .aiff,
@@ -104,15 +117,20 @@ func NewMatcherWithOptions(ctx context.Context, dir string, opts ScanOptions) (*
 	if err != nil {
 		return nil, err
 	}
+	return newMatcherFromTracks(dir, res.tracks), nil
+}
+
+func newMatcherFromTracks(dir string, tracks []provider.Track) *Matcher {
 	m := &Matcher{
-		dir:    dir,
-		byISRC: make(map[string][]provider.Track),
-		byMeta: make(map[metaKey][]provider.Track),
+		dir:     dir,
+		entries: make([]matchEntry, 0, len(tracks)),
+		byISRC:  make(map[string]int32, len(tracks)),
+		byMeta:  make(map[metaKey]int32, len(tracks)),
 	}
-	for _, t := range res.tracks {
+	for _, t := range tracks {
 		m.addTrack(t)
 	}
-	return m, nil
+	return m
 }
 
 // Count returns the number of lossless local files indexed by the matcher.
@@ -120,39 +138,63 @@ func (m *Matcher) Count() int {
 	if m == nil {
 		return 0
 	}
-	return m.count
+	return len(m.entries)
 }
 
 func (m *Matcher) addTrack(t provider.Track) {
-	m.count++
+	if len(m.entries) >= math.MaxInt32 {
+		return
+	}
+	normArtist := normalizeMetaField(t.Artist, "unknown artist")
+	normAlbum := normalizeMetaField(t.Album, "unknown album")
+	normTitle := normalizeMetaField(t.Title, "")
+
+	idx := int32(len(m.entries)) //nolint:gosec // G115: guarded by math.MaxInt32 check above
+	entry := matchEntry{
+		localPath:   t.LocalPath,
+		localFormat: t.LocalFormat,
+		normTitle:   normTitle,
+		normArtist:  normArtist,
+		normAlbum:   normAlbum,
+		duration:    t.Duration,
+		trackNumber: t.TrackNumber,
+		discNumber:  t.DiscNumber,
+		nextISRC:    -1,
+		nextMeta:    -1,
+	}
 	if code := provider.NormalizeISRC(t.ISRC); code != "" {
-		m.byISRC[code] = append(m.byISRC[code], t)
+		if prev, ok := m.byISRC[code]; ok {
+			entry.nextISRC = prev
+		}
+		m.byISRC[code] = idx
 	}
-	key := metaKey{
-		artist: normalizeMetaField(t.Artist, "unknown artist"),
-		album:  normalizeMetaField(t.Album, "unknown album"),
-		title:  normalizeMetaField(t.Title, ""),
+	if normArtist != "" && normAlbum != "" && normTitle != "" {
+		key := metaKey{artist: normArtist, album: normAlbum, title: normTitle}
+		if prev, ok := m.byMeta[key]; ok {
+			entry.nextMeta = prev
+		}
+		m.byMeta[key] = idx
 	}
-	if key.artist != "" && key.album != "" && key.title != "" {
-		m.byMeta[key] = append(m.byMeta[key], t)
-	}
+	m.entries = append(m.entries, entry)
 }
 
 // Match looks up a local lossless file for t. It checks ISRC first, falling
 // back to normalized artist + album + title + track number + duration
 // tolerance only when the fallback yields a single unambiguous candidate.
 func (m *Matcher) Match(t provider.Track) (MatchResult, bool) {
-	if m == nil || m.count == 0 {
+	if m == nil || len(m.entries) == 0 {
 		return MatchResult{}, false
 	}
 
 	if code := provider.NormalizeISRC(t.ISRC); code != "" {
-		if chosen, ok := chooseISRCCandidate(m.byISRC[code], t); ok {
-			return MatchResult{
-				Path:   chosen.LocalPath,
-				Format: trackFormat(chosen),
-				ByISRC: true,
-			}, true
+		if head, ok := m.byISRC[code]; ok {
+			if chosen, ok := m.chooseISRCCandidate(head, t); ok {
+				return MatchResult{
+					Path:   chosen.localPath,
+					Format: entryFormat(chosen),
+					ByISRC: true,
+				}, true
+			}
 		}
 	}
 
@@ -168,26 +210,33 @@ func (m *Matcher) Match(t provider.Track) (MatchResult, bool) {
 		return MatchResult{}, false
 	}
 
-	cands := m.byMeta[key]
-	var matched []provider.Track
-	for _, c := range cands {
-		if c.TrackNumber != t.TrackNumber {
-			continue
-		}
-		if t.DiscNumber > 0 && c.DiscNumber > 0 && c.DiscNumber != t.DiscNumber {
-			continue
-		}
-		if c.Duration <= 0 || !durationWithinTolerance(t.Duration, c.Duration, FallbackDurationTolerance) {
-			continue
-		}
-		matched = append(matched, c)
-	}
-	if len(matched) != 1 {
+	head, ok := m.byMeta[key]
+	if !ok {
 		return MatchResult{}, false
 	}
+	matchedIdx := int32(-1)
+	matchedCount := 0
+	for cur := head; cur >= 0; {
+		c := &m.entries[cur]
+		next := c.nextMeta
+		if c.trackNumber == t.TrackNumber &&
+			(t.DiscNumber <= 0 || c.discNumber <= 0 || c.discNumber == t.DiscNumber) &&
+			c.duration > 0 && durationWithinTolerance(t.Duration, c.duration, FallbackDurationTolerance) {
+			matchedIdx = cur
+			matchedCount++
+			if matchedCount > 1 {
+				return MatchResult{}, false
+			}
+		}
+		cur = next
+	}
+	if matchedCount != 1 {
+		return MatchResult{}, false
+	}
+	chosen := m.entries[matchedIdx]
 	return MatchResult{
-		Path:   matched[0].LocalPath,
-		Format: trackFormat(matched[0]),
+		Path:   chosen.localPath,
+		Format: entryFormat(chosen),
 		ByISRC: false,
 	}, true
 }
@@ -197,74 +246,97 @@ func (m *Matcher) Match(t provider.Track) (MatchResult, bool) {
 // FallbackDurationTolerance; unknown-duration candidates (Duration <= 0) or
 // missing want durations require title/artist metadata agreement and must
 // resolve uniquely so corrupted or mistagged files cannot act as wildcards.
-func chooseISRCCandidate(cands []provider.Track, want provider.Track) (provider.Track, bool) {
-	if len(cands) == 0 {
-		return provider.Track{}, false
+func (m *Matcher) chooseISRCCandidate(head int32, want provider.Track) (matchEntry, bool) {
+	if head < 0 {
+		return matchEntry{}, false
 	}
 	if want.Duration <= 0 {
-		return selectUniqueISRCByMeta(cands, want)
+		var allBuf [4]int32
+		all := allBuf[:0]
+		for cur := head; cur >= 0; cur = m.entries[cur].nextISRC {
+			all = append(all, cur)
+		}
+		return m.selectUniqueISRCByMeta(all, want)
 	}
-	var matched []provider.Track
-	var unknown []provider.Track
-	for i := range cands {
-		c := cands[i]
-		if c.Duration <= 0 {
-			if isrcMetadataCompatible(c, want) {
-				unknown = append(unknown, c)
+
+	// Fast path: single candidate with known duration.
+	if first := &m.entries[head]; first.nextISRC < 0 && first.duration > 0 {
+		if durationWithinTolerance(want.Duration, first.duration, FallbackDurationTolerance) {
+			return *first, true
+		}
+		return matchEntry{}, false
+	}
+
+	var matchedBuf [4]int32
+	var unknownBuf [4]int32
+	matched := matchedBuf[:0]
+	unknown := unknownBuf[:0]
+	wantMetaReady := false
+	var wantTitle, wantArtist string
+	for cur := head; cur >= 0; cur = m.entries[cur].nextISRC {
+		c := &m.entries[cur]
+		if c.duration <= 0 {
+			if !wantMetaReady {
+				wantTitle = normalizeMetaField(want.Title, "")
+				wantArtist = normalizeMetaField(want.Artist, "unknown artist")
+				wantMetaReady = true
+			}
+			if isrcMetadataCompatible(c, wantTitle, wantArtist) {
+				unknown = append(unknown, cur)
 			}
 			continue
 		}
-		if durationWithinTolerance(want.Duration, c.Duration, FallbackDurationTolerance) {
-			matched = append(matched, c)
+		if durationWithinTolerance(want.Duration, c.duration, FallbackDurationTolerance) {
+			matched = append(matched, cur)
 		}
 	}
 	if len(matched) == 1 {
-		return matched[0], true
+		return m.entries[matched[0]], true
 	}
 	if len(matched) > 1 {
-		return selectUniqueISRCByMeta(matched, want)
+		return m.selectUniqueISRCByMeta(matched, want)
 	}
 	if len(unknown) == 1 {
-		return unknown[0], true
+		return m.entries[unknown[0]], true
 	}
-	return provider.Track{}, false
+	return matchEntry{}, false
 }
 
-func selectUniqueISRCByMeta(cands []provider.Track, want provider.Track) (provider.Track, bool) {
-	var compatible []provider.Track
-	for i := range cands {
-		if isrcMetadataCompatible(cands[i], want) {
-			compatible = append(compatible, cands[i])
+func (m *Matcher) selectUniqueISRCByMeta(candIdxs []int32, want provider.Track) (matchEntry, bool) {
+	wantTitle := normalizeMetaField(want.Title, "")
+	wantArtist := normalizeMetaField(want.Artist, "unknown artist")
+	var compatBuf [4]int32
+	compatible := compatBuf[:0]
+	for _, idx := range candIdxs {
+		if isrcMetadataCompatible(&m.entries[idx], wantTitle, wantArtist) {
+			compatible = append(compatible, idx)
 		}
 	}
 	if len(compatible) == 1 {
-		return compatible[0], true
+		return m.entries[compatible[0]], true
 	}
 	if len(compatible) > 1 {
 		if wantAlbum := normalizeMetaField(want.Album, "unknown album"); wantAlbum != "" {
-			var albumMatched []provider.Track
-			for i := range compatible {
-				if metaTextRelated(normalizeMetaField(compatible[i].Album, "unknown album"), wantAlbum) {
-					albumMatched = append(albumMatched, compatible[i])
+			var albumBuf [4]int32
+			albumMatched := albumBuf[:0]
+			for _, idx := range compatible {
+				if metaTextRelated(m.entries[idx].normAlbum, wantAlbum) {
+					albumMatched = append(albumMatched, idx)
 				}
 			}
 			if len(albumMatched) == 1 {
-				return albumMatched[0], true
+				return m.entries[albumMatched[0]], true
 			}
 		}
 	}
-	return provider.Track{}, false
+	return matchEntry{}, false
 }
 
-func isrcMetadataCompatible(c, want provider.Track) bool {
-	wantTitle := normalizeMetaField(want.Title, "")
-	cTitle := normalizeMetaField(c.Title, "")
-	if wantTitle != "" && (cTitle == "" || !metaTextRelated(cTitle, wantTitle)) {
+func isrcMetadataCompatible(c *matchEntry, wantTitle, wantArtist string) bool {
+	if wantTitle != "" && (c.normTitle == "" || !metaTextRelated(c.normTitle, wantTitle)) {
 		return false
 	}
-	wantArtist := normalizeMetaField(want.Artist, "unknown artist")
-	cArtist := normalizeMetaField(c.Artist, "unknown artist")
-	if wantArtist != "" && (cArtist == "" || !metaTextRelated(cArtist, wantArtist)) {
+	if wantArtist != "" && (c.normArtist == "" || !metaTextRelated(c.normArtist, wantArtist)) {
 		return false
 	}
 	return true
@@ -280,11 +352,11 @@ func metaTextRelated(a, b string) bool {
 	return strings.Contains(" "+a+" ", " "+b+" ") || strings.Contains(" "+b+" ", " "+a+" ")
 }
 
-func trackFormat(t provider.Track) string {
-	if t.LocalFormat != "" {
-		return t.LocalFormat
+func entryFormat(e matchEntry) string {
+	if e.localFormat != "" {
+		return e.localFormat
 	}
-	return LosslessFormatLabel(t.LocalPath)
+	return LosslessFormatLabel(e.localPath)
 }
 
 // LosslessFormatLabel returns the human-readable format badge ("FLAC", "ALAC",
