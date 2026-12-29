@@ -5349,6 +5349,41 @@ func TestModel_GlowTickGatedWhenPaused(t *testing.T) {
 	}
 }
 
+type spyPollControllerPlayer struct {
+	*mockPlayer
+	calls []bool
+}
+
+func (s *spyPollControllerPlayer) SetHighFreqPosition(enabled bool) {
+	s.calls = append(s.calls, enabled)
+}
+
+func TestModel_SyncPositionPollRateWithLyricsPanel(t *testing.T) {
+	sp := &spyPollControllerPlayer{mockPlayer: newMockPlayer()}
+	m := New(testCfg(), &mockProvider{}, sp, Options{})
+	m.introStep = introDone
+	m.width = 120
+	m.height = 40
+
+	// Opening the Lyrics panel ('y') enables high-frequency position polling.
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if len(sp.calls) != 1 || !sp.calls[0] {
+		t.Fatalf("opening lyrics panel: SetHighFreqPosition calls = %v, want [true]", sp.calls)
+	}
+
+	// Redundant updates while lyrics remains open must not re-notify the player.
+	_, _ = m.Update(glowTickMsg(time.Now()))
+	if len(sp.calls) != 1 {
+		t.Fatalf("redundant update while lyrics open produced extra calls: %v", sp.calls)
+	}
+
+	// Closing the Lyrics panel ('esc') restores default cadence.
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if len(sp.calls) != 2 || sp.calls[1] {
+		t.Fatalf("closing lyrics panel: SetHighFreqPosition calls = %v, want [true false]", sp.calls)
+	}
+}
+
 func TestArtworkLRU_ReusesDecodedImageAcrossTracksAndEvictsOldest(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

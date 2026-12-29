@@ -1283,6 +1283,49 @@ func TestPollPositionParksWhenIdleOrPaused(t *testing.T) {
 	}
 }
 
+func TestPollPositionAdaptiveCadence(t *testing.T) {
+	sink := &pollSpySink{}
+	p := &Player{
+		sink:         sink,
+		doneCh:       make(chan struct{}),
+		pollWakeCh:   make(chan struct{}, 1),
+		curStreamURL: "http://127.0.0.1/stream/s1/tok.aac",
+	}
+	p.bgWg.Go(p.pollPosition)
+	t.Cleanup(func() { _ = p.Close() })
+
+	if err := p.Play(); err != nil {
+		t.Fatalf("Play: %v", err)
+	}
+	// Play() itself samples sink.Position() once; measure pollPosition ticks after Play.
+	afterPlay := sink.posCalls.Load()
+
+	// Default cadence is 500ms: in 320ms no poll tick should have fired yet.
+	time.Sleep(320 * time.Millisecond)
+	if got := sink.posCalls.Load() - afterPlay; got != 0 {
+		t.Fatalf("poll ticks after 320ms at default 500ms cadence = %d, want 0", got)
+	}
+
+	// Switching to high-frequency (250ms) resets the ticker and produces faster polls.
+	beforeHi := sink.posCalls.Load()
+	p.SetHighFreqPosition(true)
+	time.Sleep(650 * time.Millisecond)
+	hiCalls := sink.posCalls.Load() - beforeHi
+	if hiCalls < 2 {
+		t.Fatalf("poll ticks after 650ms at 250ms high-freq cadence = %d, want >= 2", hiCalls)
+	}
+
+	// Disabling high-frequency restores the 500ms cadence cleanly.
+	p.SetHighFreqPosition(false)
+	p.SetHighFreqPosition(false) // idempotent
+	time.Sleep(20 * time.Millisecond)
+	beforeDefault := sink.posCalls.Load()
+	time.Sleep(320 * time.Millisecond)
+	if got := sink.posCalls.Load() - beforeDefault; got != 0 {
+		t.Fatalf("poll ticks within 320ms after returning to 500ms cadence = %d, want 0", got)
+	}
+}
+
 func TestHybridRejectsSymlinkSwapBeforeSink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink test")

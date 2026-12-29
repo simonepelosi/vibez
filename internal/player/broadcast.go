@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+
+	"github.com/simone-vibes/vibez/internal/provider"
 )
 
 const (
@@ -67,24 +69,48 @@ func (b *Broadcast) Subscribe() <-chan State {
 	return sub.ch
 }
 
-func cloneState(s State) State {
-	if s.Track != nil {
-		t := *s.Track
-		t.Genres = slices.Clone(t.Genres)
-		t.AudioVariants = slices.Clone(t.AudioVariants)
-		s.Track = &t
-	}
-	s.Logs = slices.Clone(s.Logs)
-	return s
-}
-
 // Send delivers an isolated copy of s to every subscriber. It does nothing after Close.
 func (b *Broadcast) Send(s State) {
 	b.mu.Lock()
-	subs := slices.Clone(b.subs)
+	n := len(b.subs)
+	if n == 0 {
+		b.mu.Unlock()
+		return
+	}
+	var stackSubs [8]*subscriber
+	var subs []*subscriber
+	if n <= len(stackSubs) {
+		subs = stackSubs[:n]
+		copy(subs, b.subs)
+	} else {
+		subs = slices.Clone(b.subs)
+	}
 	b.mu.Unlock()
+
+	// Clone caller-owned slices once per Send so caller mutations cannot race
+	// subscribers, without duplicating read-only string slices per subscriber.
+	if len(s.Logs) > 0 {
+		s.Logs = slices.Clone(s.Logs)
+	}
+	if s.Track != nil {
+		baseTrack := *s.Track
+		if len(baseTrack.Genres) > 0 {
+			baseTrack.Genres = slices.Clone(baseTrack.Genres)
+		}
+		if len(baseTrack.AudioVariants) > 0 {
+			baseTrack.AudioVariants = slices.Clone(baseTrack.AudioVariants)
+		}
+		tracks := make([]provider.Track, n)
+		for i, sub := range subs {
+			tracks[i] = baseTrack
+			sc := s
+			sc.Track = &tracks[i]
+			sub.push(sc)
+		}
+		return
+	}
 	for _, sub := range subs {
-		sub.push(cloneState(s))
+		sub.push(s)
 	}
 }
 

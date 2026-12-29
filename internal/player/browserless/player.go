@@ -104,6 +104,7 @@ type Player struct {
 	shuffleNextID      string                   // track ID picked to play next under shuffle
 	shuffleNewPass     bool                     // shuffleNextID opens a new repeat-all pass
 	sessionExpiredOnce sync.Once
+	highFreqPos        bool
 	doneCh             chan struct{}
 	pollWakeCh         chan struct{}
 	closeOnce          sync.Once
@@ -461,14 +462,34 @@ func (p *Player) signalPoll() {
 	}
 }
 
+const (
+	defaultPositionPollInterval  = 500 * time.Millisecond
+	highFreqPositionPollInterval = 250 * time.Millisecond
+)
+
+// SetHighFreqPosition switches position polling between the 250ms cadence
+// (used when synced lyrics are visible) and the 500ms default cadence.
+func (p *Player) SetHighFreqPosition(enabled bool) {
+	p.mu.Lock()
+	if p.highFreqPos == enabled {
+		p.mu.Unlock()
+		return
+	}
+	p.highFreqPos = enabled
+	p.mu.Unlock()
+	p.signalPoll()
+}
+
 func (p *Player) pollPosition() {
 	var ticker *time.Ticker
 	var tickC <-chan time.Time
+	var currentInterval time.Duration
 	stopTicker := func() {
 		if ticker != nil {
 			ticker.Stop()
 			ticker = nil
 			tickC = nil
+			currentInterval = 0
 		}
 	}
 	defer stopTicker()
@@ -477,14 +498,22 @@ func (p *Player) pollPosition() {
 		p.mu.RLock()
 		closed := p.closed
 		active := p.state.Playing && !p.state.Loading
+		wantInterval := defaultPositionPollInterval
+		if p.highFreqPos {
+			wantInterval = highFreqPositionPollInterval
+		}
 		p.mu.RUnlock()
 		if closed {
 			return false
 		}
 		if active {
 			if ticker == nil {
-				ticker = time.NewTicker(250 * time.Millisecond)
+				ticker = time.NewTicker(wantInterval)
 				tickC = ticker.C
+				currentInterval = wantInterval
+			} else if currentInterval != wantInterval {
+				ticker.Reset(wantInterval)
+				currentInterval = wantInterval
 			}
 		} else {
 			stopTicker()

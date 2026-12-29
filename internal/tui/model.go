@@ -483,6 +483,7 @@ type Model struct {
 	// Animation
 	glowStep    int
 	glowRunning bool
+	highFreqPos bool
 	introStep   int    // introDone (-1) when complete
 	initStatus  string // status text shown on the loading screen
 
@@ -1657,6 +1658,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case EngineReadyMsg:
 		m.player = msg.Player
 		m.provider = msg.Provider
+		m.highFreqPos = false
 		m.stateCh = msg.Player.Subscribe()
 		m.library.m = views.NewLibrary(msg.Provider)
 		// Re-apply the window size that was stored from the earlier WindowSizeMsg,
@@ -1863,7 +1865,28 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	m.ensureErrTick(&cmds)
+	m.syncPositionPollRate()
 	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) isLyricsPanelOpen() bool {
+	return m.mode == modeNormal && !m.debugView &&
+		m.activePanel >= 0 && m.activePanel < len(m.panels) &&
+		m.panels[m.activePanel] == m.lyricsP
+}
+
+func (m *Model) syncPositionPollRate() {
+	if m.player == nil {
+		return
+	}
+	want := m.isLyricsPanelOpen()
+	if want == m.highFreqPos {
+		return
+	}
+	m.highFreqPos = want
+	if ctrl, ok := m.player.(player.PositionPollController); ok {
+		ctrl.SetHighFreqPosition(want)
+	}
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
