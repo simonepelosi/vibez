@@ -561,3 +561,25 @@ func TestDiscoveryV2_VibeViewRendersSourceDriftAndCount(t *testing.T) {
 		}
 	}
 }
+
+// Removing the playing track leaves the player with a queue index but no
+// track. Neither refill may run, or crash, until something plays again.
+func TestRefill_NoTrackPlaying(t *testing.T) {
+	for name, enable := range map[string]func(*Model){
+		"discovery": func(m *Model) { m.discovery.enabled, m.discovery.autoMode = true, true },
+		"radio":     func(m *Model) { m.radio.enabled = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newModel(&indexedMockPlayer{mockPlayer: newMockPlayer()})
+			m.queueTracks = []provider.Track{{ID: "next"}}
+			m.queueIDs = []string{"next"}
+			enable(m)
+
+			m.Update(playerStateMsg{})
+
+			if m.discovery.refilling || m.radio.refilling {
+				t.Error("refill started with no track playing")
+			}
+		})
+	}
+}

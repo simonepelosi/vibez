@@ -1018,9 +1018,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lyricsP.m.SetPosition(s.Position)
 		}
 		// Compute how many queued tracks remain after the currently playing song.
+		// Nothing is playing once the current track is removed from the queue,
+		// so there is nothing to refill after.
 		remainingAhead := -1
-		if curIdx := m.currentQueueIndex(s.Track); curIdx >= 0 {
-			remainingAhead = len(m.queueTracks) - 1 - curIdx
+		if s.Track != nil {
+			if curIdx := m.currentQueueIndex(s.Track); curIdx >= 0 {
+				remainingAhead = len(m.queueTracks) - 1 - curIdx
+			}
 		}
 		// Discovery: in auto mode, fire once <= AutoRefillThreshold tracks remain
 		// ahead so the queue keeps a smooth lookahead buffer even across skips.
