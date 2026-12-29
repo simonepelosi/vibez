@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1] — 2026-12-29
+
+### Fixed
+- **Unavailable tracks could be dropped or double-skipped in the TUI (#340)** — `waitForState` no longer coalesces away state updates carrying a skipped track ID, error, or log line, and the `CONTENT_RESTRICTED` handler only calls `Next()` when the player hasn't already advanced past the unavailable track, ensuring restricted songs are removed from the queue and blacklisted for Discovery/radio without skipping a playable track or stopping at the end of the queue (thanks to `@ianswope`).
+- **Moving queued tracks down with `J` desynced the player queue (#341)** — removed the off-by-one decrement for downward moves in `MoveInQueue` across the browserless, Linux, and macOS players so the player queue matches the TUI index (matching Windows; thanks to `@ianswope`).
+- **Crash when removing the currently playing track with Discovery or radio active (#342)** — the Discovery and radio auto-refill checks now wait until a track is actually playing instead of dereferencing a `nil` current track after removal (thanks to `@ianswope`).
+- **Linux local player reported 0% volume and ignored startup volume (#343)** — tracks and reports actual GStreamer volume changes on Linux starting from 100% (rather than reporting 0% and snapping volume-up to 5% or unmute to 0%), initializes the macOS local player at 100%, and reads the player's initial volume at TUI startup when no volume is saved in config (thanks to `@ianswope`).
+
 ## [2.7.0] — 2026-12-29
 
 ### Added
