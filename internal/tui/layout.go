@@ -2035,8 +2035,7 @@ func (m *Model) playQueueFrom(idx int) tea.Cmd {
 	m.playerState.Loading = true
 	m.playerState.Playing = false
 	m.playerState.Position = 0
-	ids := m.queueIDs
-	return m.playerCmd(func(p player.Player) error { return p.SetQueue(ids) })
+	return m.setQueueCmd(m.queueTracks, m.queueIDs, provider.Container{})
 }
 
 // ── Mouse handling ────────────────────────────────────────────────────────────

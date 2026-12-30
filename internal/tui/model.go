@@ -1260,7 +1260,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queueIDs = ids
 			m.queue.SetTracks(m.queueTracks)
 			m.appendLog(fmt.Sprintf("[feed] playing %q (%d tracks)", msg.item.Title, len(ids)))
-			return m, m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, source) })
+			return m, m.setQueueCmd(tracks, ids, source)
 		}
 		if msg.playNext {
 			return m, m.playNextFromCmd(msg.item.Title, msg.tracks, ids, source)
@@ -1269,7 +1269,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.queueIDs = append(m.queueIDs, ids...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[feed] queued %q (%d tracks)", msg.item.Title, len(ids)))
-		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, ids, source) })
+		return m, m.appendQueueCmd(msg.tracks, ids, source)
 
 	case views.VibeQueryMsg:
 		// User submitted a vibe description — start async provider search.
@@ -1648,7 +1648,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.playerState.Loading = true
 			m.playerState.Playing = false
 			m.playerState.Position = 0
-			return m, m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, msg.container) })
+			return m, m.setQueueCmd(m.queueTracks, ids, msg.container)
 		}
 		if msg.playNext {
 			m.mode = modeNormal
@@ -1658,7 +1658,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.queueIDs = append(m.queueIDs, ids...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[search] queued %q (%d tracks)", msg.label, len(ids)))
-		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, ids, msg.container) })
+		return m, m.appendQueueCmd(msg.tracks, ids, msg.container)
 
 	case views.QueueTracksMsg:
 		if len(msg.Tracks) == 0 || len(msg.IDs) == 0 {
@@ -1671,7 +1671,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.queueIDs = append(m.queueIDs, msg.IDs...)
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[library] queued %q (%d tracks)", msg.Label, len(msg.IDs)))
-		return m, m.playerCmd(func(p player.Player) error { return appendQueueFrom(p, msg.IDs, msg.Container) })
+		return m, m.appendQueueCmd(msg.Tracks, msg.IDs, msg.Container)
 
 	case views.PlayTracksMsg:
 		if msg.PlaylistID == "" && len(msg.Tracks) == len(msg.IDs) && len(msg.Tracks) > 0 {
@@ -1706,12 +1706,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.queueIDs = msg.IDs
 		m.queue.SetTracks(m.queueTracks)
-		cmds = append(cmds, m.playerCmd(func(p player.Player) error {
-			if msg.PlaylistID != "" {
+		if msg.PlaylistID != "" {
+			cmds = append(cmds, m.playerCmd(func(p player.Player) error {
 				return p.SetPlaylist(msg.PlaylistID, msg.StartIdx)
-			}
-			return setQueueFrom(p, msg.IDs, msg.Container)
-		}))
+			}))
+		} else {
+			cmds = append(cmds, m.setQueueCmd(msg.Tracks, msg.IDs, msg.Container))
+		}
 		m.mode = modeNormal
 		m.activePanel = -1
 
@@ -2036,7 +2037,7 @@ func (m *Model) handleSearchKey(k string, msg tea.KeyPressMsg) tea.Cmd {
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
 			m.mode = modeNormal
-			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
+			return m.setQueueCmd(m.queueTracks, m.queueIDs, provider.Container{})
 		}
 		// Album: fetch all tracks then play.
 		if a := m.search.SelectedAlbum(); a != nil {
@@ -2057,7 +2058,7 @@ func (m *Model) handleSearchKey(k string, msg tea.KeyPressMsg) tea.Cmd {
 			m.queueTracks = append(m.queueTracks, tc)
 			m.queueIDs = append(m.queueIDs, views.PlaybackID(tc))
 			m.queue.SetTracks(m.queueTracks)
-			return m.playerCmd(func(p player.Player) error { return p.AppendQueue([]string{views.PlaybackID(tc)}) })
+			return m.appendQueueCmd([]provider.Track{tc}, []string{views.PlaybackID(tc)}, provider.Container{})
 		}
 		// Album: fetch all tracks then add to queue.
 		if a := m.search.SelectedAlbum(); a != nil {
@@ -3006,31 +3007,49 @@ func appendQueueFrom(p player.Player, ids []string, c provider.Container) error 
 }
 
 // Players that would otherwise look tracks up by ID over the network can take
-// the details we already have, so queueing never holds up the UI loop.
+// the details we already have. Queueing then never holds up the UI loop, and a
+// slow lookup can't land after, and undo, a later change to the queue.
 type trackQueuer interface {
 	SetQueueTracks([]provider.Track, provider.Container) error
 	AppendQueueTracks([]provider.Track, provider.Container) error
 }
 
 func setQueueTracks(p player.Player, tracks []provider.Track, ids []string, c provider.Container) error {
-	if q, ok := p.(trackQueuer); ok {
+	if q, ok := p.(trackQueuer); ok && len(tracks) == len(ids) {
 		return q.SetQueueTracks(withPlaybackIDs(tracks, ids), c)
 	}
 	return setQueueFrom(p, ids, c)
 }
 
 func appendQueueTracks(p player.Player, tracks []provider.Track, ids []string, c provider.Container) error {
-	if q, ok := p.(trackQueuer); ok {
+	if q, ok := p.(trackQueuer); ok && len(tracks) == len(ids) {
 		return q.AppendQueueTracks(withPlaybackIDs(tracks, ids), c)
 	}
 	return appendQueueFrom(p, ids, c)
 }
 
+// setQueueCmd replaces the player's queue. The command runs in the background,
+// so it takes copies: later keys change the queue slices in place.
+func (m *Model) setQueueCmd(tracks []provider.Track, ids []string, c provider.Container) tea.Cmd {
+	tracks, ids = slices.Clone(tracks), slices.Clone(ids)
+	return m.playerCmd(func(p player.Player) error { return setQueueTracks(p, tracks, ids, c) })
+}
+
+// appendQueueCmd is setQueueCmd for adding to the end of the queue.
+func (m *Model) appendQueueCmd(tracks []provider.Track, ids []string, c provider.Container) tea.Cmd {
+	tracks, ids = slices.Clone(tracks), slices.Clone(ids)
+	return m.playerCmd(func(p player.Player) error { return appendQueueTracks(p, tracks, ids, c) })
+}
+
 // withPlaybackIDs returns copies of tracks identified by the IDs they play by.
-// Library songs keep their library ID, which the player resolves on load.
+// Library songs go by ID alone: the player looks those up when they load, and
+// only fetches their full catalog details if none are filled in yet.
 func withPlaybackIDs(tracks []provider.Track, ids []string) []provider.Track {
 	out := slices.Clone(tracks)
 	for i := range out {
+		if strings.HasPrefix(ids[i], "i.") {
+			out[i] = provider.Track{}
+		}
 		out[i].ID, out[i].CatalogID = ids[i], ids[i]
 	}
 	return out
@@ -4035,7 +4054,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.playerState.Playing = false
 			m.playerState.Position = 0
 			m.queue.SetTracks(m.queueTracks)
-			return m.playerCmd(func(p player.Player) error { return p.SetQueue(m.queueIDs) })
+			return m.setQueueCmd(m.queueTracks, m.queueIDs, provider.Container{})
 		}
 
 	case "a":
@@ -4045,7 +4064,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.queueTracks = append(m.queueTracks, tc)
 			m.queueIDs = append(m.queueIDs, views.PlaybackID(tc))
 			m.queue.SetTracks(m.queueTracks)
-			return m.playerCmd(func(p player.Player) error { return p.AppendQueue([]string{views.PlaybackID(tc)}) })
+			return m.appendQueueCmd([]provider.Track{tc}, []string{views.PlaybackID(tc)}, provider.Container{})
 		}
 
 	default:
@@ -4711,12 +4730,15 @@ func (m *Model) playNextFromCmd(label string, tracks []provider.Track, ids []str
 		m.playerState.Position = 0
 		m.queue.SetTracks(m.queueTracks)
 		m.appendLog(fmt.Sprintf("[queue] play now: %s", label))
-		return m.playerCmd(func(p player.Player) error { return setQueueFrom(p, ids, c) })
+		return m.setQueueCmd(tracks, ids, c)
 	}
 
 	if insertIdx > origLen {
 		insertIdx = origLen
 	}
+
+	// The slices below can share memory with the queue, which later keys change.
+	added, addedIDs := slices.Clone(tracks), slices.Clone(ids)
 
 	// Insert locally
 	m.queueTracks = append(m.queueTracks[:insertIdx], append(tracks, m.queueTracks[insertIdx:]...)...)
@@ -4727,12 +4749,12 @@ func (m *Model) playNextFromCmd(label string, tracks []provider.Track, ids []str
 
 	return m.playerCmd(func(p player.Player) error {
 		if nq, ok := p.(player.NextQueuer); ok {
-			return nq.PlayNext(ids)
+			return nq.PlayNext(addedIDs)
 		}
-		if err := appendQueueFrom(p, ids, c); err != nil {
+		if err := appendQueueTracks(p, added, addedIDs, c); err != nil {
 			return err
 		}
-		for i := range len(ids) {
+		for i := range len(addedIDs) {
 			from := origLen + i
 			to := insertIdx + i
 			if err := p.MoveInQueue(from, to); err != nil {
