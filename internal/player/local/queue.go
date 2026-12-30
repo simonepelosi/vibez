@@ -1,4 +1,4 @@
-//go:build windows
+//go:build linux || windows || (darwin && cgo)
 
 package local
 
@@ -39,7 +39,7 @@ type queueEntry struct {
 func newQueue() queue { return queue{cur: -1} }
 
 func (q *queue) current() (provider.Track, bool) {
-	if q.cur < 0 {
+	if q.cur < 0 || q.cur >= len(q.entries) {
 		return provider.Track{}, false
 	}
 	return q.entries[q.cur].track, true
@@ -154,8 +154,9 @@ func (q *queue) clear() {
 }
 
 // advance moves cur to the entry that plays next and reports whether there
-// is one. auto marks a track that ended by itself, the only case repeat-one
-// replays; a skip always moves on.
+// is one. Repeat-one replays the current track only when auto is set. Windows
+// sets it just for a track that ended by itself, so a skip moves on; Linux and
+// macOS set it for skips too, which replay as they do with Apple Music.
 func (q *queue) advance(auto bool) bool {
 	if q.cur < 0 {
 		return false
@@ -179,12 +180,36 @@ func (q *queue) advance(auto bool) bool {
 	case pos+1 < len(q.order):
 		q.cur = q.indexOf(q.order[pos+1])
 	case q.repeat == player.RepeatModeAll:
-		q.newShuffleCycle()
-		q.cur = q.indexOf(q.order[0])
+		q.restart()
 	default:
 		return false
 	}
 	return true
+}
+
+// restart goes back to the first entry, or under shuffle to the first of a new
+// random pass.
+func (q *queue) restart() {
+	switch {
+	case q.cur < 0:
+	case q.shuffle:
+		q.newShuffleCycle()
+		q.cur = q.indexOf(q.order[0])
+	default:
+		q.cur = 0
+	}
+}
+
+// startAt makes the entry at idx current. Under shuffle that opens a new pass,
+// so the entries before idx still get their turn.
+func (q *queue) startAt(idx int) {
+	q.cur = idx
+	if q.shuffle {
+		pos := q.orderPos()
+		q.order[0], q.order[pos] = q.order[pos], q.order[0]
+		rest := q.order[1:]
+		rand.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] }) //nolint:gosec // music shuffle
+	}
 }
 
 // previous moves cur to the entry that played before, wrapping only under
