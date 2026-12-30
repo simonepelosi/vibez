@@ -344,7 +344,6 @@ func (m *Model) renderModernLayout() string {
 
 	statusPadded := m.statusLinesPadded(m.statusWidth())
 	npH := m.nowPlayingHeight()
-	panelH := m.panelHeightWithStatus(len(statusPadded))
 
 	var sb strings.Builder
 	grow := m.layoutCache.lastFrameLen
@@ -375,14 +374,17 @@ func (m *Model) renderModernLayout() string {
 	sb.WriteByte('\n')
 
 	// ── Bottom Panel Area ──
-	activePanel, activeTitle, activeSuffix, panelBorderSt, panelTitleSt := m.activeFullPanelSpec()
-	switch {
-	case activePanel != nil:
-		m.renderFullCardPanel(&sb, activeTitle, activeSuffix, m.width, panelH, panelBorderSt, panelTitleSt, activePanel)
-	default:
-		m.renderSplitCards(&sb, m.width, panelH)
+	if !m.fullArtActive() {
+		panelH := m.panelHeightWithStatus(len(statusPadded))
+		activePanel, activeTitle, activeSuffix, panelBorderSt, panelTitleSt := m.activeFullPanelSpec()
+		switch {
+		case activePanel != nil:
+			m.renderFullCardPanel(&sb, activeTitle, activeSuffix, m.width, panelH, panelBorderSt, panelTitleSt, activePanel)
+		default:
+			m.renderSplitCards(&sb, m.width, panelH)
+		}
+		sb.WriteByte('\n')
 	}
-	sb.WriteByte('\n')
 
 	// ── Status Dock ──
 	for i, line := range statusPadded {
@@ -1024,10 +1026,23 @@ func (m *Model) buildTopBar(w int) (string, []topHitZone) {
 	return out, hits
 }
 
+// wantsArt reports whether either cover view (:art or :art full) is on.
+func (m *Model) wantsArt() bool {
+	return m.artMode || m.fullArt
+}
+
+// fullArtActive reports whether Now Playing fills the window (:art full).
+// Anything that needs the bottom panel area, such as an open panel, search or
+// the command palette, shows the normal layout until it is closed.
+func (m *Model) fullArtActive() bool {
+	return m.fullArt && m.activePanel == -1 && m.mode == modeNormal && !m.debugView &&
+		!m.vibe.IsFocused() && !m.vibe.PickerActive()
+}
+
 // artModeActive reports whether the now-playing hero is currently showing
 // (or loading) the album-art view rather than text-only layout.
 func (m *Model) artModeActive() bool {
-	if !m.artMode || m.supportsArtColor == nil {
+	if !m.wantsArt() || m.supportsArtColor == nil {
 		return false
 	}
 	t := m.playerState.Track
@@ -1060,6 +1075,10 @@ func (m *Model) canFitSideBySideArt(contentW, availH int) (ok bool, artRows, art
 }
 
 func (m *Model) nowPlayingHeight() int {
+	if m.fullArtActive() {
+		// Everything but the top bar, the card's borders and the status dock.
+		return max(7, m.height-3-len(m.statusLines(m.statusWidth())))
+	}
 	if !m.artModeActive() {
 		return 7
 	}
@@ -2110,7 +2129,7 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	}
 
 	panelTopY := 1 + (2 + m.nowPlayingHeight())
-	if ev.Y < panelTopY {
+	if ev.Y < panelTopY || m.fullArtActive() {
 		return nil
 	}
 
@@ -2184,6 +2203,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 						m.mode = modeNormal
 						m.vibe.Blur()
 						m.activePanel = -1
+						m.fullArt = false
 						m.lastKey = ""
 						return nil
 					}
@@ -2219,6 +2239,10 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 				}
 			}
 		}
+		return nil
+	}
+
+	if m.fullArtActive() {
 		return nil
 	}
 
