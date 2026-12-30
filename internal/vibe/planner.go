@@ -40,6 +40,11 @@ const (
 	maxLocalSummaryBytes = 4096
 )
 
+var (
+	jsonMarshal               = json.Marshal
+	httpNewRequestWithContext = http.NewRequestWithContext
+)
+
 // SeedTrack is a specific (Artist, Title) recommendation produced by a Planner.
 type SeedTrack struct {
 	Artist string `json:"artist"`
@@ -273,9 +278,6 @@ func (a *KeywordAgent) Plan(_ context.Context, req PlanRequest) (*VibePlan, erro
 	queries := a.ToSearchQueries(v)
 	if len(queries) > 3 {
 		queries = queries[:3]
-	}
-	if len(queries) == 0 {
-		queries = []string{clean}
 	}
 	explanation := clean
 	if v.Mood != "" && v.Mood != "unknown" {
@@ -594,7 +596,7 @@ func probeOllamaWithPolicy(ctx context.Context, baseURL, preferredModel string, 
 	if client == nil {
 		client = noRedirectHTTPClient(defaultProbeTimeout)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/tags", nil)
+	req, err := httpNewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/tags", nil)
 	if err != nil {
 		return "", err
 	}
@@ -674,11 +676,11 @@ func (p *OllamaPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, e
 		Stream: false,
 		Format: vibePlanJSONSchema,
 	}
-	rawReq, err := json.Marshal(reqBody)
+	rawReq, err := jsonMarshal(reqBody)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/api/chat", bytes.NewReader(rawReq))
+	httpReq, err := httpNewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/api/chat", bytes.NewReader(rawReq))
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +798,7 @@ func probeOpenAICompatWithPolicy(ctx context.Context, baseURL, preferredModel st
 	if client == nil {
 		client = noRedirectHTTPClient(defaultProbeTimeout)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/models", nil)
+	req, err := httpNewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/models", nil)
 	if err != nil {
 		return "", err
 	}
@@ -887,11 +889,11 @@ func (p *OpenAICompatPlanner) Plan(ctx context.Context, req PlanRequest) (*VibeP
 	reqBody.ResponseFormat.JSONSchema.Strict = true
 	reqBody.ResponseFormat.JSONSchema.Schema = vibePlanJSONSchema
 
-	rawReq, err := json.Marshal(reqBody)
+	rawReq, err := jsonMarshal(reqBody)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/v1/chat/completions", bytes.NewReader(rawReq))
+	httpReq, err := httpNewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/v1/chat/completions", bytes.NewReader(rawReq))
 	if err != nil {
 		return nil, err
 	}

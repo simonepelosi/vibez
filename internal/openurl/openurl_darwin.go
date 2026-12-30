@@ -4,14 +4,19 @@ package openurl
 
 import "os/exec"
 
+var (
+	execCommand = exec.Command
+	waitCmd     = func(cmd *exec.Cmd) { _ = cmd.Wait() }
+)
+
 func Open(rawURL string) error {
 	if err := validateURL(rawURL); err != nil {
 		return err
 	}
-	cmd := exec.Command("open", "--", rawURL) //nolint:gosec
+	cmd := execCommand("open", "--", rawURL)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	go waitCmd(cmd)
 	return nil
 }

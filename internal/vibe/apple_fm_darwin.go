@@ -26,12 +26,34 @@ const (
 	appleFMSiblingBinary = "vibez-apple-fm"
 )
 
+type swiftToolchainCandidate struct {
+	root   string
+	swiftc string
+	sdk    string
+}
+
 var (
 	appleFMBuildMu     sync.Mutex
 	appleFMWarmupOnce  sync.Once
 	appleFMFrameworkFn = func() bool {
 		_, err := os.Stat(appleFMFrameworkPath)
 		return err == nil
+	}
+	osUserCacheDir           = os.UserCacheDir
+	osGetuid                 = os.Getuid
+	osExecutable             = os.Executable
+	compileAppleFMHelperFn   = compileAppleFMHelper
+	appleFMDefaultToolchains = []swiftToolchainCandidate{
+		{
+			root:   "/Library/Developer/CommandLineTools",
+			swiftc: "/Library/Developer/CommandLineTools/usr/bin/swiftc",
+			sdk:    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+		},
+		{
+			root:   "/Applications/Xcode.app/Contents/Developer",
+			swiftc: "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+			sdk:    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+		},
 	}
 )
 
@@ -41,7 +63,7 @@ func appleFMHelperHash() string {
 }
 
 func appleFMCacheDir() (string, error) {
-	base, err := os.UserCacheDir()
+	base, err := osUserCacheDir()
 	if err != nil || strings.TrimSpace(base) == "" {
 		return "", errors.New("cannot determine user cache directory")
 	}
@@ -66,7 +88,7 @@ func verifyOwnedExecutable(path string) error {
 		return errors.New("helper must not be group- or world-writable")
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		uid := os.Getuid()
+		uid := osGetuid()
 		if uid >= 0 && int64(st.Uid) != int64(uid) && st.Uid != 0 {
 			return errors.New("helper is owned by another user")
 		}
@@ -104,38 +126,22 @@ func verifyToolchainBinary(path, rootDir string) (string, error) {
 // pop up the macOS Command Line Tools installation GUI dialog on machines
 // without CLT installed.
 func findConcreteSwiftToolchain() (swiftcPath, sdkPath string, ok bool) {
-	type candidate struct {
-		root   string
-		swiftc string
-		sdk    string
-	}
-	var cands []candidate
+	var cands []swiftToolchainCandidate
 	if devDir := strings.TrimSpace(os.Getenv("DEVELOPER_DIR")); devDir != "" && filepath.IsAbs(devDir) {
 		cands = append(cands,
-			candidate{
+			swiftToolchainCandidate{
 				root:   devDir,
 				swiftc: filepath.Join(devDir, "Toolchains", "XcodeDefault.xctoolchain", "usr", "bin", "swiftc"),
 				sdk:    filepath.Join(devDir, "Platforms", "MacOSX.platform", "Developer", "SDKs", "MacOSX.sdk"),
 			},
-			candidate{
+			swiftToolchainCandidate{
 				root:   devDir,
 				swiftc: filepath.Join(devDir, "usr", "bin", "swiftc"),
 				sdk:    filepath.Join(devDir, "SDKs", "MacOSX.sdk"),
 			},
 		)
 	}
-	cands = append(cands,
-		candidate{
-			root:   "/Library/Developer/CommandLineTools",
-			swiftc: "/Library/Developer/CommandLineTools/usr/bin/swiftc",
-			sdk:    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
-		},
-		candidate{
-			root:   "/Applications/Xcode.app/Contents/Developer",
-			swiftc: "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
-			sdk:    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-		},
-	)
+	cands = append(cands, appleFMDefaultToolchains...)
 
 	for _, c := range cands {
 		verified, err := verifyToolchainBinary(c.swiftc, c.root)
@@ -151,7 +157,7 @@ func findConcreteSwiftToolchain() (swiftcPath, sdkPath string, ok bool) {
 }
 
 func siblingAppleFMHelperPath() string {
-	exe, err := os.Executable()
+	exe, err := osExecutable()
 	if err != nil || exe == "" {
 		return ""
 	}
@@ -193,13 +199,13 @@ func resolveAppleFMHelper(ctx context.Context, allowCompile bool) (string, error
 			go func() {
 				buildCtx, cancel := context.WithTimeout(context.Background(), appleFMCompileTimeout)
 				defer cancel()
-				_, _ = compileAppleFMHelper(buildCtx, swiftc, sdk, cacheDir, cachedPath)
+				_, _ = compileAppleFMHelperFn(buildCtx, swiftc, sdk, cacheDir, cachedPath)
 			}()
 		})
 		return "", errors.New("apple-fm helper compiling in background")
 	}
 
-	return compileAppleFMHelper(ctx, swiftc, sdk, cacheDir, cachedPath)
+	return compileAppleFMHelperFn(ctx, swiftc, sdk, cacheDir, cachedPath)
 }
 
 func compileAppleFMHelper(ctx context.Context, swiftc, sdk, cacheDir, dstPath string) (string, error) {
@@ -214,7 +220,7 @@ func compileAppleFMHelper(ctx context.Context, swiftc, sdk, cacheDir, dstPath st
 	}
 	_ = os.Chmod(cacheDir, 0o700) //nolint:gosec // G302: owner-only cache directory
 
-	tmpDir, err := os.MkdirTemp(cacheDir, ".apple-fm-build-*")
+	tmpDir, err := osMkdirTemp(cacheDir, ".apple-fm-build-*")
 	if err != nil {
 		return "", fmt.Errorf("create apple-fm build dir: %w", err)
 	}

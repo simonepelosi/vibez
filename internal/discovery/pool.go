@@ -108,11 +108,7 @@ func FallbackQueries(seed *provider.Track, similarity float64) []string {
 
 // AdjacentGenre returns a genre stylistically adjacent to g.
 func AdjacentGenre(g string) string {
-	adjs := AdjacentGenres(g)
-	if len(adjs) > 0 {
-		return adjs[0]
-	}
-	return "Electronic"
+	return AdjacentGenres(g)[0]
 }
 
 // AdjacentGenres returns stylistically neighboring genres for g.

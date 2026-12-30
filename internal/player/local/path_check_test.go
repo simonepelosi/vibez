@@ -1,6 +1,7 @@
 package local
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,12 @@ func TestVerifyRegularAudioPath(t *testing.T) {
 	}
 	if got != filepath.Clean(regFile) {
 		t.Fatalf("got %q, want %q", got, filepath.Clean(regFile))
+	}
+
+	for _, bad := range []string{"", "/tmp/bad\x00.flac"} {
+		if isSafeAudioPathForOS(bad, runtime.GOOS) {
+			t.Errorf("isSafeAudioPathForOS(%q, %q) = true, want false", bad, runtime.GOOS)
+		}
 	}
 
 	for _, badWin := range []string{
@@ -83,4 +90,32 @@ func TestVerifyRegularAudioPath(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("windows unsafe path check", func(t *testing.T) {
+		origOS := audioPathOS
+		t.Cleanup(func() { audioPathOS = origOS })
+		audioPathOS = "windows"
+		if _, err := VerifyRegularAudioPath("/tmp/song.flac"); err == nil {
+			t.Fatal("expected error for non-drive path under windows OS mode")
+		}
+	})
+
+	t.Run("invalid normalized audio path", func(t *testing.T) {
+		origClean := cleanAudioPath
+		t.Cleanup(func() { cleanAudioPath = origClean })
+		cleanAudioPath = func(string) string { return "relative.flac" }
+		if _, err := VerifyRegularAudioPath(regFile); err == nil {
+			t.Fatal("expected error for invalid normalized audio path")
+		}
+	})
+
+	t.Run("verify open regular audio failure", func(t *testing.T) {
+		origVerify := verifyOpenRegularFn
+		t.Cleanup(func() { verifyOpenRegularFn = origVerify })
+		wantErr := errors.New("open verification failed")
+		verifyOpenRegularFn = func(string, os.FileInfo) error { return wantErr }
+		if _, err := VerifyRegularAudioPath(regFile); !errors.Is(err, wantErr) {
+			t.Fatalf("got error %v, want %v", err, wantErr)
+		}
+	})
 }

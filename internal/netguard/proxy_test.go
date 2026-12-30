@@ -2,6 +2,7 @@ package netguard
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -269,5 +270,75 @@ func TestNewSafeRoundTripper_NegotiatesHTTP2WithoutFrameMismatch(t *testing.T) {
 	nilBaseRT, ok := NewSafeRoundTripper(nil, time.Second, false).(*safeRoundTripper)
 	if !ok || !nilBaseRT.base.ForceAttemptHTTP2 {
 		t.Fatal("nil-base NewSafeRoundTripper did not enable ForceAttemptHTTP2")
+	}
+}
+
+func TestNewSafeRoundTripper_DefaultTimeoutAndErrorPaths(t *testing.T) {
+	rt := NewSafeRoundTripper(nil, 0, false)
+	if resp, err := rt.RoundTrip(nil); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("RoundTrip(nil) = nil error, want error")
+	}
+	if resp, err := rt.RoundTrip(&http.Request{}); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("RoundTrip(nil URL) = nil error, want error")
+	}
+
+	proxyErr := errors.New("proxy lookup failed")
+	errRT := NewSafeRoundTripper(&http.Transport{
+		Proxy: func(*http.Request) (*url.URL, error) {
+			return nil, proxyErr
+		},
+	}, 0, false)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://is1-ssl.mzstatic.com/cover.jpg", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, rtErr := errRT.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(rtErr, proxyErr) {
+		t.Fatalf("RoundTrip error = %v, want %v", rtErr, proxyErr)
+	}
+}
+
+func TestCanonicalProxyAddr(t *testing.T) {
+	cases := []struct {
+		name string
+		u    *url.URL
+		want string
+	}{
+		{"nil", nil, ""},
+		{"empty host", &url.URL{Scheme: "http"}, ""},
+		{"https default port", &url.URL{Scheme: "https", Host: "proxy.example"}, "proxy.example:443"},
+		{"socks5 default port", &url.URL{Scheme: "socks5", Host: "proxy.example"}, "proxy.example:1080"},
+		{"socks5h default port", &url.URL{Scheme: "socks5h", Host: "proxy.example"}, "proxy.example:1080"},
+		{"http default port", &url.URL{Scheme: "http", Host: "proxy.example"}, "proxy.example:80"},
+		{"explicit port", &url.URL{Scheme: "http", Host: "127.0.0.1:7890"}, "127.0.0.1:7890"},
+	}
+	for _, tc := range cases {
+		if got := canonicalProxyAddr(tc.u); got != tc.want {
+			t.Errorf("canonicalProxyAddr(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSameDialTarget(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"invalid", "127.0.0.1:80", false},
+		{"127.0.0.1:80", "invalid", false},
+		{"127.0.0.1:80", "127.0.0.1:81", false},
+		{"[::ffff:127.0.0.1]:8080", "127.0.0.1:8080", true},
+		{"proxy.local:8080", "PROXY.LOCAL:8080", true},
+		{"127.0.0.1:8080", "localhost:8080", false},
+	}
+	for _, tc := range cases {
+		if got := sameDialTarget(tc.a, tc.b); got != tc.want {
+			t.Errorf("sameDialTarget(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

@@ -27,6 +27,26 @@ const (
 	tokenFileName      = "control.token"
 )
 
+type tokenTempFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	WriteString(string) (int, error)
+	Close() error
+}
+
+var (
+	defaultEndpointFn      = DefaultEndpoint
+	tokenPathForEndpointFn = tokenPathForEndpoint
+	dialLocalFn            = dialLocal
+	verifyServerPeerFn     = verifyServerPeer
+	randReadFn             = rand.Read
+	jsonMarshalFn          = json.Marshal
+	readTokenBytesFn       = os.ReadFile
+	createTempTokenFileFn  = func(dir, pattern string) (tokenTempFile, error) {
+		return os.CreateTemp(dir, pattern)
+	}
+)
+
 // Server listens on a user-private local IPC endpoint (Unix domain socket on
 // Linux/macOS, per-user DACL named pipe on Windows) and authenticates every
 // connection with both OS peer credentials and a per-session 256-bit token.
@@ -53,12 +73,12 @@ func Start(endpoint string, handler *Handler, logFn func(string)) (*Server, erro
 	}
 	if strings.TrimSpace(endpoint) == "" {
 		var err error
-		endpoint, err = DefaultEndpoint()
+		endpoint, err = defaultEndpointFn()
 		if err != nil {
 			return nil, err
 		}
 	}
-	tokenPath, err := tokenPathForEndpoint(endpoint)
+	tokenPath, err := tokenPathForEndpointFn(endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +169,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(ipcConnTimeout))
 
-	if err := verifyServerPeer(conn); err != nil {
+	if err := verifyServerPeerFn(conn); err != nil {
 		s.writeResponse(conn, Response{OK: false, Error: "unauthorized peer"})
 		return
 	}
@@ -182,7 +202,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		s.writeResponse(conn, Response{OK: false, Error: err.Error()})
 		return
 	}
-	raw, err := json.Marshal(result)
+	raw, err := jsonMarshalFn(result)
 	if err != nil {
 		s.writeResponse(conn, Response{OK: false, Error: "failed to encode result"})
 		return
@@ -191,7 +211,7 @@ func (s *Server) serveConn(conn net.Conn) {
 }
 
 func (s *Server) writeResponse(conn net.Conn, resp Response) {
-	raw, err := json.Marshal(resp)
+	raw, err := jsonMarshalFn(resp)
 	if err != nil {
 		return
 	}
@@ -215,12 +235,12 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	endpoint := c.Endpoint
 	if endpoint == "" {
 		var err error
-		endpoint, err = DefaultEndpoint()
+		endpoint, err = defaultEndpointFn()
 		if err != nil {
 			return err
 		}
 	}
-	tokenPath, err := tokenPathForEndpoint(endpoint)
+	tokenPath, err := tokenPathForEndpointFn(endpoint)
 	if err != nil {
 		return err
 	}
@@ -232,7 +252,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		return fmt.Errorf("ipc: read auth token: %w", err)
 	}
 
-	conn, err := dialLocal(ctx, endpoint)
+	conn, err := dialLocalFn(ctx, endpoint)
 	if err != nil {
 		return ErrNotRunning
 	}
@@ -246,13 +266,13 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 
 	var rawParams json.RawMessage
 	if params != nil {
-		b, err := json.Marshal(params)
+		b, err := jsonMarshalFn(params)
 		if err != nil {
 			return err
 		}
 		rawParams = b
 	}
-	rawReq, err := json.Marshal(Request{
+	rawReq, err := jsonMarshalFn(Request{
 		Token:  token,
 		Method: method,
 		Params: rawParams,
@@ -352,7 +372,7 @@ func (c *Client) Control(ctx context.Context, params ControlParams) (*ActionResu
 
 func generateToken() (string, error) {
 	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
+	if _, err := randReadFn(buf[:]); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(buf[:]), nil
@@ -365,7 +385,7 @@ func writeTokenFile(path, token string) error {
 	}
 	_ = os.Chmod(dir, 0o700) //nolint:gosec // G302: owner-only runtime directory
 
-	tmp, err := os.CreateTemp(dir, ".control-token-*")
+	tmp, err := createTempTokenFileFn(dir, ".control-token-*")
 	if err != nil {
 		return err
 	}
@@ -402,7 +422,7 @@ func readTokenFile(path string) (string, error) {
 	if fi.Size() > 4096 {
 		return "", errors.New("token file unexpectedly large")
 	}
-	raw, err := os.ReadFile(path) //nolint:gosec // G304,G703: validated regular token file
+	raw, err := readTokenBytesFn(path) //nolint:gosec // G304,G703: validated regular token file
 	if err != nil {
 		return "", err
 	}

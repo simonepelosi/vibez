@@ -3,7 +3,9 @@ package netguard
 import (
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestIsUnsafeAddr_CoversSpecialUseAndTransitionRanges(t *testing.T) {
@@ -122,4 +124,133 @@ func TestSafeDialControl_BlocksUnsafeTargets(t *testing.T) {
 	if err := withLoop("tcp", "100.64.0.1:8080", nil); err == nil {
 		t.Error("SafeDialControl(true)(100.64.0.1) = nil, want error")
 	}
+}
+
+func TestIsUnsafeIP_InvalidSliceLength(t *testing.T) {
+	for _, ip := range []net.IP{{}, {1, 2, 3}} {
+		if !IsUnsafeIP(ip) {
+			t.Errorf("IsUnsafeIP(%v) = false, want true", ip)
+		}
+	}
+}
+
+func TestIsNumericIPv4Label_AndNonCanonicalHost(t *testing.T) {
+	cases := []struct {
+		label string
+		want  bool
+	}{
+		{"", false},
+		{"0x", false},
+		{"0X", false},
+		{"0x1g", false},
+		{"0x7F", true},
+		{"0X7f000001", true},
+		{"0x10000000000000000", false},
+		{"127", true},
+		{"0177", true},
+		{"abc", false},
+	}
+	for _, tc := range cases {
+		if got := isNumericIPv4Label(tc.label); got != tc.want {
+			t.Errorf("isNumericIPv4Label(%q) = %v, want %v", tc.label, got, tc.want)
+		}
+	}
+
+	if IsNonCanonicalIPv4Host("1.2.3.4.5") {
+		t.Error("IsNonCanonicalIPv4Host(1.2.3.4.5) = true, want false")
+	}
+	if IsNonCanonicalIPv4Host("") {
+		t.Error("IsNonCanonicalIPv4Host(\"\") = true, want false")
+	}
+	if IsNonCanonicalIPv4Host("1..2") {
+		t.Error("IsNonCanonicalIPv4Host(1..2) = true, want false")
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	for _, host := range []string{"localhost", "LOCALHOST.", "127.0.0.1", "::1"} {
+		if !IsLoopbackHost(host) {
+			t.Errorf("IsLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"::1%lo0", "example.com", "93.184.216.34"} {
+		if IsLoopbackHost(host) {
+			t.Errorf("IsLoopbackHost(%q) = true, want false", host)
+		}
+	}
+}
+
+func TestHasUnsafeControlRunes_InvalidUTF8(t *testing.T) {
+	if !HasUnsafeControlRunes("\xff") {
+		t.Error("HasUnsafeControlRunes(invalid UTF-8) = false, want true")
+	}
+}
+
+func TestParseSafeURL_AdditionalEdgeCasesAndHelper(t *testing.T) {
+	if _, err := ParseSafeURL("https://is1-ssl.mzstatic.com/art.jpg", 10, false); err == nil {
+		t.Error("expected error when URL exceeds maxLen")
+	}
+	if _, err := ParseSafeURL("https://example.com/%zz", 2048, false); err == nil {
+		t.Error("expected error for invalid URL escape")
+	}
+	if _, err := ParseSafeURL("https://:443/path", 2048, false); err == nil {
+		t.Error("expected error for URL missing hostname")
+	}
+	if _, err := ParseSafeURL("ftp://is1-ssl.mzstatic.com/art.jpg", 2048, false); err == nil {
+		t.Error("expected error for disallowed scheme ftp")
+	}
+
+	if !IsSafePublicHTTPSURL("https://is1-ssl.mzstatic.com/art.jpg", 2048, false) {
+		t.Error("IsSafePublicHTTPSURL(public HTTPS) = false, want true")
+	}
+	if IsSafePublicHTTPSURL("http://127.0.0.1:8080/art.jpg", 2048, false) {
+		t.Error("IsSafePublicHTTPSURL(loopback HTTP with allowLoopback=false) = true, want false")
+	}
+	if !IsSafePublicHTTPSURL("http://localhost:8080/art.jpg", 2048, true) {
+		t.Error("IsSafePublicHTTPSURL(localhost HTTP with allowLoopback=true) = false, want true")
+	}
+}
+
+func TestSafeDialControl_InvalidAddresses(t *testing.T) {
+	ctrl := SafeDialControl(false)
+	if err := ctrl("tcp", "not-a-host-port", nil); err == nil {
+		t.Error("expected error for address without port")
+	}
+	if err := ctrl("tcp", "example.com:443", nil); err == nil {
+		t.Error("expected error for unparseable non-IP host")
+	}
+}
+
+func TestNewSafeDialContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+
+	strictDial := NewSafeDialContext(time.Second, false)
+	if conn, dialErr := strictDial(t.Context(), "tcp", ln.Addr().String()); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("NewSafeDialContext(allowLoopback=false) allowed loopback dial")
+	}
+
+	loopbackDial := NewSafeDialContext(time.Second, true)
+	conn, err := loopbackDial(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("NewSafeDialContext(allowLoopback=true) failed: %v", err)
+	}
+	_ = conn.Close()
 }

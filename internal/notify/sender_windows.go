@@ -25,6 +25,8 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 
 type windowsSender struct{}
 
+var windowsExecCommandContext = exec.CommandContext
+
 func newPlatformSender() Sender {
 	return &windowsSender{}
 }
@@ -34,7 +36,7 @@ func (s *windowsSender) Send(ctx context.Context, n Notification) error {
 	if body == "" {
 		body = "Now playing"
 	}
-	cmd := exec.CommandContext(ctx, "powershell.exe",
+	cmd := windowsExecCommandContext(ctx, "powershell.exe",
 		"-NoProfile",
 		"-NonInteractive",
 		"-WindowStyle", "Hidden",

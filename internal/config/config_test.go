@@ -3,6 +3,7 @@ package config_test
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -695,5 +696,193 @@ func TestDiscoveryLastfmEnabled(t *testing.T) {
 	}
 	if reloaded.DiscoveryLastfmEnabled() {
 		t.Error("discovery_lastfm=false was lost on save")
+	}
+}
+
+func TestConfig_NilReceiversAndAccessors(t *testing.T) {
+	var nilCfg *config.Config
+
+	// Nil receiver getters and setters must be safe no-ops / defaults.
+	if got := nilCfg.Storefront(); got != "" {
+		t.Errorf("nil.Storefront() = %q, want empty", got)
+	}
+	nilCfg.SetStorefront("us")
+	if nilCfg.GetAlbumArt() {
+		t.Error("nil.GetAlbumArt() = true, want false")
+	}
+	nilCfg.SetAlbumArt(true)
+	if nilCfg.GetReducedMotion() {
+		t.Error("nil.GetReducedMotion() = true, want false")
+	}
+	nilCfg.SetReducedMotion(true)
+	if nilCfg.DesktopNotificationsEnabled() {
+		t.Error("nil.DesktopNotificationsEnabled() = true, want false")
+	}
+	if got := nilCfg.GetEQBands(); got != nil {
+		t.Errorf("nil.GetEQBands() = %v, want nil", got)
+	}
+	nilCfg.SetEQBands([]config.EQBand{{Frequency: 60}})
+	if b, m := nilCfg.VibeConfig(); b != "" || m != "" {
+		t.Errorf("nil.VibeConfig() = (%q, %q), want empty", b, m)
+	}
+	nilCfg.SetVibeConfig("ollama", "m")
+	if nilCfg.VibeACPEnabled() {
+		t.Error("nil.VibeACPEnabled() = true, want false")
+	}
+	if got := nilCfg.GetVibeEndpoint(); got != "" {
+		t.Errorf("nil.GetVibeEndpoint() = %q, want empty", got)
+	}
+	if nilCfg.HasVolume() {
+		t.Error("nil.HasVolume() = true, want false")
+	}
+	if got := nilCfg.VolumeOrDefault(); got != 1.0 {
+		t.Errorf("nil.VolumeOrDefault() = %v, want 1.0", got)
+	}
+	if !nilCfg.DiscordRPCEnabled() {
+		t.Error("nil.DiscordRPCEnabled() = false, want true")
+	}
+	if nilCfg.MCPIPCEnabled() {
+		t.Error("nil.MCPIPCEnabled() = true, want false")
+	}
+	nilCfg.SetVolume(0.5)
+	if nilCfg.IsVibeLocalOnly() {
+		t.Error("nil.IsVibeLocalOnly() = true, want false")
+	}
+	if nilCfg.HybridPlaybackEnabled() {
+		t.Error("nil.HybridPlaybackEnabled() = true, want false")
+	}
+	if got := nilCfg.GetMusicDir(); got != "" {
+		t.Errorf("nil.GetMusicDir() = %q, want empty", got)
+	}
+	if got := nilCfg.DeveloperToken(); got != "" {
+		t.Errorf("nil.DeveloperToken() = %q, want empty", got)
+	}
+	if got := nilCfg.UserToken(); got != "" {
+		t.Errorf("nil.UserToken() = %q, want empty", got)
+	}
+	if d, u := nilCfg.GetAppleTokens(); d != "" || u != "" {
+		t.Errorf("nil.GetAppleTokens() = (%q, %q), want empty", d, u)
+	}
+	nilCfg.SetUserToken("u")
+	if got := nilCfg.GetLastfmAPIKey(); got != "" {
+		t.Errorf("nil.GetLastfmAPIKey() = %q, want empty", got)
+	}
+	if bps, err := nilCfg.AudioBitrateKbps(); err != nil || bps != 256 {
+		t.Errorf("nil.AudioBitrateKbps() = (%d, %v), want (256, nil)", bps, err)
+	}
+	if got := nilCfg.SessionsDir(); got != "" {
+		t.Errorf("nil.SessionsDir() = %q, want empty", got)
+	}
+
+	// Non-nil config getters & setters.
+	cfg := &config.Config{
+		DesktopNotifications: true,
+		VibeACP:              true,
+		MCPIPC:               true,
+		HybridPlayback:       true,
+		MusicDir:             "/music",
+		LastfmAPIKey:         "lfm-key",
+	}
+	cfg.SetReducedMotion(true)
+	if !cfg.GetReducedMotion() {
+		t.Error("GetReducedMotion() = false, want true")
+	}
+	if cfg.HasVolume() {
+		t.Error("HasVolume() = true on unset volume, want false")
+	}
+	if got := cfg.VolumeOrDefault(); got != 1.0 {
+		t.Errorf("VolumeOrDefault() on unset volume = %v, want 1.0", got)
+	}
+	cfg.SetVolume(0.75)
+	if !cfg.HasVolume() || cfg.VolumeOrDefault() != 0.75 {
+		t.Errorf("Volume after SetVolume(0.75) = (%v, %v), want (true, 0.75)", cfg.HasVolume(), cfg.VolumeOrDefault())
+	}
+	if !cfg.DesktopNotificationsEnabled() {
+		t.Error("DesktopNotificationsEnabled() = false, want true")
+	}
+	if !cfg.VibeACPEnabled() {
+		t.Error("VibeACPEnabled() = false, want true")
+	}
+	if !cfg.MCPIPCEnabled() {
+		t.Error("MCPIPCEnabled() = false, want true")
+	}
+	if !cfg.HybridPlaybackEnabled() {
+		t.Error("HybridPlaybackEnabled() = false, want true")
+	}
+	if got := cfg.GetMusicDir(); got != "/music" {
+		t.Errorf("GetMusicDir() = %q, want /music", got)
+	}
+	if got := cfg.GetLastfmAPIKey(); got != "lfm-key" {
+		t.Errorf("GetLastfmAPIKey() = %q, want lfm-key", got)
+	}
+	// Empty runtime developer token must be ignored.
+	cfg.AppleDeveloperToken = "existing"
+	cfg.SetRuntimeDeveloperToken("")
+	if cfg.DeveloperToken() != "existing" {
+		t.Errorf("SetRuntimeDeveloperToken('') overwrote token: %q", cfg.DeveloperToken())
+	}
+	// Invalid audio bitrate returns error.
+	if err := cfg.SetAudioBitrate(999); err == nil {
+		t.Error("SetAudioBitrate(999) expected error, got nil")
+	}
+	// Unsaved config has empty SessionsDir; saved config has sibling sessions dir.
+	if got := cfg.SessionsDir(); got != "" {
+		t.Errorf("unsaved SessionsDir() = %q, want empty", got)
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	wantSessions := filepath.Join(dir, "sessions")
+	if got := cfg.SessionsDir(); got != wantSessions {
+		t.Errorf("SessionsDir() = %q, want %q", got, wantSessions)
+	}
+}
+
+func TestDiscordRPCEnabled_AndPersistence(t *testing.T) {
+	if !(&config.Config{}).DiscordRPCEnabled() {
+		t.Error("unset DiscordRPC must default to true")
+	}
+
+	path := writeCfg(t, map[string]any{"discord_rpc": false})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DiscordRPCEnabled() {
+		t.Error("discord_rpc=false must disable Discord RPC")
+	}
+
+	out := filepath.Join(t.TempDir(), "saved.json")
+	if err := cfg.Save(out); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DiscordRPCEnabled() {
+		t.Error("discord_rpc=false was lost on save")
+	}
+}
+
+func TestLoad_NormalizesEmptyAudioQuality(t *testing.T) {
+	path := writeCfg(t, map[string]any{"audio_quality": ""})
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AudioQuality != "high" {
+		t.Errorf("AudioQuality = %q, want high", cfg.AudioQuality)
+	}
+}
+
+func TestSave_MarshalError(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.SetVolume(math.NaN())
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := cfg.Save(path); err == nil {
+		t.Fatal("expected marshal error for NaN volume, got nil")
 	}
 }

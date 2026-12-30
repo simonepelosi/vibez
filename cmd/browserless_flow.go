@@ -138,14 +138,23 @@ func (c *reauthCoordinator) prepareReauth(interactive bool, run func(context.Con
 	}
 }
 
+var (
+	updaterCheckAndUpdate       = updater.CheckAndUpdate
+	updaterUpdateNow            = updater.UpdateNow
+	authLoginWithContext        = auth.LoginWithContext
+	authIsDeveloperTokenExpired = auth.IsDeveloperTokenExpired
+	newBrowserlessPlayer        = browserless.New
+	restartProcessFn            = restartProcess
+	startControlIPCFn           = startControlIPC
+	startDesktopNotifyFn        = startDesktopNotifications
+	newBrowserlessTUI           = tui.New
+)
+
 // startReauth schedules an auth attempt and suppresses the "session expired"
 // notice on interactive :login/:auth so it does not overwrite the user's
 // login banner or race ahead of a cancellation check.
 func (c *reauthCoordinator) startReauth(allowWhenLoggedOut bool, hooks reauthHooks) tea.Cmd {
 	return c.prepareReauth(allowWhenLoggedOut, func(reauthCtx context.Context, gen uint64) {
-		if reauthCtx.Err() != nil {
-			return
-		}
 		if !allowWhenLoggedOut && hooks.onExpired != nil {
 			hooks.onExpired()
 		}
@@ -328,7 +337,7 @@ func (c *hybridCoordinator) emitProgressLog(cleanDir string, p localProvider.Sca
 
 func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onStorefront func(string), audioBitrateKbps int) error {
 	var (
-		prog         *tea.Program
+		prog         teaProgram
 		activePlayer atomic.Pointer[browserless.Player]
 	)
 	scanCtx, cancelScan := context.WithCancel(context.Background())
@@ -363,11 +372,11 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 				}
 			},
 			login: func(reauthCtx context.Context) error {
-				return auth.LoginWithContext(reauthCtx, cfg, tuiAuthLog)
+				return authLoginWithContext(reauthCtx, cfg, tuiAuthLog)
 			},
 			onSuccess: func(devTok, usrTok string, gen uint64) {
 				if onStorefront != nil {
-					if _, sf := auth.CheckTokens(devTok, usrTok); sf != "" {
+					if _, sf := authCheckTokens(devTok, usrTok); sf != "" {
 						onStorefront(sf)
 					}
 				}
@@ -397,21 +406,26 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	opts.HybridEnabled = cfg.HybridPlaybackEnabled()
 	opts.HybridDir = cfg.GetMusicDir()
 	opts.OnRescan = hybridState.triggerScan
-	prog = tea.NewProgram(tui.New(cfg, nil, nil, opts))
+	prog = newTeaProgram(newBrowserlessTUI(cfg, nil, nil, opts))
 	playerCh := make(chan *browserless.Player, 1)
 	restartExe := make(chan string, 1)
 	defer hybridState.closeAndWait()
 	defer cancelScan()
 	defer authState.cancelActive()
 	var (
-		stopRPC      func()
-		stopActivity func()
-		stopIPCMu    sync.Mutex
-		stopIPC      func()
-		ipcClosed    bool
-		stopNotifyMu sync.Mutex
-		stopNotify   func()
-		notifyClosed bool
+		stopServicesMu sync.Mutex
+		servicesClosed bool
+		stopServices   []func()
+		registerStop   = func(fn func()) {
+			stopServicesMu.Lock()
+			if servicesClosed {
+				stopServicesMu.Unlock()
+				fn()
+				return
+			}
+			stopServices = append(stopServices, fn)
+			stopServicesMu.Unlock()
+		}
 	)
 
 	go func() {
@@ -424,10 +438,10 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 			authStatus        = auth.TokensValid
 			sf                string
 			wg                sync.WaitGroup
-			optimisticSession = usrTok != "" && initialStorefront != "" && !auth.IsDeveloperTokenExpired(devTok)
+			optimisticSession = usrTok != "" && initialStorefront != "" && !authIsDeveloperTokenExpired(devTok)
 		)
 		wg.Go(func() {
-			exe = updater.CheckAndUpdate(version.Version, noUpdate, func(msg string) {
+			exe = updaterCheckAndUpdate(version.Version, noUpdate, func(msg string) {
 				prog.Send(tui.InitStatusMsg(msg))
 			})
 		})
@@ -435,7 +449,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 			prog.Send(tui.InitStatusMsg("Checking Apple Music session..."))
 			wg.Go(func() {
 				dTok, uTok := cfg.GetAppleTokens()
-				authStatus, sf = auth.CheckTokens(dTok, uTok)
+				authStatus, sf = authCheckTokens(dTok, uTok)
 			})
 		}
 		wg.Wait()
@@ -455,7 +469,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 				_ = cfg.Save("")
 			case auth.DeveloperTokenRejected:
 				devTokenRejected = true
-				res := updater.UpdateNow(version.Version, noUpdate, func(msg string) {
+				res := updaterUpdateNow(version.Version, noUpdate, func(msg string) {
 					prog.Send(tui.InitStatusMsg(msg))
 				})
 				if res.Outcome == updater.OutcomeInstalled {
@@ -478,7 +492,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 		if cfg.UserToken() == "" && !authState.loggedOut.Load() {
 			if gen, loginCtx, cancelLogin, ok := authState.beginLogin(false, false); ok {
 				prog.Send(tui.InitStatusMsg("Authorizing with Apple Music..."))
-				err := auth.LoginWithContext(loginCtx, cfg, tuiAuthLog)
+				err := authLoginWithContext(loginCtx, cfg, tuiAuthLog)
 				authState.finishLogin(cancelLogin)
 				if err != nil {
 					if !errors.Is(err, auth.ErrLoginCancelled) {
@@ -491,7 +505,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 					return
 				}
 				if initialStorefront == "" && onStorefront != nil {
-					if _, sf := auth.CheckTokens(dTok, uTok); sf != "" {
+					if _, sf := authCheckTokens(dTok, uTok); sf != "" {
 						onStorefront(sf)
 					}
 				}
@@ -502,7 +516,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 			prog.Send(tui.InitStatusMsg("Starting audio engine..."))
 		}
 		prov := apple.New(cfg)
-		blPlayer, err := browserless.New(cfg, prov, func(msg string) {
+		blPlayer, err := newBrowserlessPlayer(cfg, prov, func(msg string) {
 			if !devTokenRejected {
 				prog.Send(tui.InitStatusMsg(msg))
 			}
@@ -524,7 +538,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 				if uTok == "" {
 					return
 				}
-				st, freshSF := auth.CheckTokens(dTok, uTok)
+				st, freshSF := authCheckTokens(dTok, uTok)
 				if authState.loggedOut.Load() {
 					return
 				}
@@ -548,31 +562,16 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 
 		// Last.fm scrobbler, Discord RPC, play activity, opt-in MCP IPC & desktop notifications
 		startLastfmScrobbler(cfg, blPlayer, debugLog)
-		stopRPC = startDiscordRPC(cfg, blPlayer, debugLog)
-		stopActivity = startPlayActivity(cfg, blPlayer, debugLog)
-		ipcCleanup, ipcLog := startControlIPC(cfg, prov, blPlayer, func(tracks []provider.Track) {
+		registerStop(startDiscordRPC(cfg, blPlayer, debugLog))
+		registerStop(startPlayActivity(cfg, blPlayer, debugLog))
+		ipcCleanup, ipcLog := startControlIPCFn(cfg, prov, blPlayer, func(tracks []provider.Track) {
 			prog.Send(tui.QueueSyncMsg{Tracks: tracks})
 		})
 		if ipcLog != "" {
 			debugLog(ipcLog)
 		}
-		stopIPCMu.Lock()
-		if ipcClosed {
-			stopIPCMu.Unlock()
-			ipcCleanup()
-		} else {
-			stopIPC = ipcCleanup
-			stopIPCMu.Unlock()
-		}
-		notifyCleanup := startDesktopNotifications(cfg, blPlayer, opts.IconPath, debugLog)
-		stopNotifyMu.Lock()
-		if notifyClosed {
-			stopNotifyMu.Unlock()
-			notifyCleanup()
-		} else {
-			stopNotify = notifyCleanup
-			stopNotifyMu.Unlock()
-		}
+		registerStop(ipcCleanup)
+		registerStop(startDesktopNotifyFn(cfg, blPlayer, opts.IconPath, debugLog))
 
 		backendLabel := browserlessBackendLabel(audioBitrateKbps)
 		prog.Send(tui.EngineReadyMsg{
@@ -593,27 +592,13 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 	}
 	cancelScan()
 	hybridState.closeAndWait()
-	if stopRPC != nil {
-		stopRPC()
-	}
-	if stopActivity != nil {
-		stopActivity()
-	}
-	stopIPCMu.Lock()
-	ipcClosed = true
-	ipcCleanup := stopIPC
-	stopIPC = nil
-	stopIPCMu.Unlock()
-	if ipcCleanup != nil {
-		ipcCleanup()
-	}
-	stopNotifyMu.Lock()
-	notifyClosed = true
-	notifyCleanup := stopNotify
-	stopNotify = nil
-	stopNotifyMu.Unlock()
-	if notifyCleanup != nil {
-		notifyCleanup()
+	stopServicesMu.Lock()
+	servicesClosed = true
+	toStop := stopServices
+	stopServices = nil
+	stopServicesMu.Unlock()
+	for _, fn := range toStop {
+		fn()
 	}
 
 	select {
@@ -624,7 +609,7 @@ func runBrowserlessFlow(cfg *config.Config, opts tui.Options, onUserToken, onSto
 
 	select {
 	case exe := <-restartExe:
-		if restartErr := restartProcess(exe); restartErr != nil {
+		if restartErr := restartProcessFn(exe); restartErr != nil {
 			return errors.Join(err, fmt.Errorf("restarting into the update at %s: %w", exe, restartErr))
 		}
 	default:

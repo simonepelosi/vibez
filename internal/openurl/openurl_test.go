@@ -27,6 +27,7 @@ func TestValidateURL(t *testing.T) {
 		"https:///missing-host",
 		"//evil.com/path",
 		"not-a-url",
+		"https://example.com/%zz",
 	}
 	for _, u := range invalid {
 		if err := validateURL(u); err == nil {

@@ -191,9 +191,6 @@ func ResolvePlan(ctx context.Context, prov provider.Provider, plan *VibePlan, ra
 			tracks[i], tracks[j] = tracks[j], tracks[i]
 		})
 	}
-	if len(tracks) > maxTracks {
-		tracks = tracks[:maxTracks]
-	}
 
 	warnings := dedupeStrings(reasons)
 	if len(tracks) == 0 {

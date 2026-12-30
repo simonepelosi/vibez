@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1111,5 +1112,763 @@ func TestUpdate_Ed25519SignedRelease(t *testing.T) {
 		if got := readFile(t, exe); got != "old binary" {
 			t.Errorf("binary modified with malformed release public key: %q", got)
 		}
+	})
+}
+
+// ── additional coverage tests ─────────────────────────────────────────────────
+
+type failCloseWriter struct {
+	bytes.Buffer
+	closeErr error
+}
+
+func (w *failCloseWriter) Close() error { return w.closeErr }
+
+type failCloseReader struct {
+	io.Reader
+	closeErr error
+}
+
+func (r *failCloseReader) Close() error { return r.closeErr }
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+type fakeStagedFile struct {
+	name     string
+	chmodErr error
+	writeErr error
+	syncErr  error
+	closeErr error
+}
+
+func (f *fakeStagedFile) Name() string            { return f.name }
+func (f *fakeStagedFile) Chmod(os.FileMode) error { return f.chmodErr }
+func (f *fakeStagedFile) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	return len(p), nil
+}
+func (f *fakeStagedFile) Sync() error  { return f.syncErr }
+func (f *fakeStagedFile) Close() error { return f.closeErr }
+
+func TestParseReleasePubKey_Encodings(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"hex", hex.EncodeToString(pub)},
+		{"base64-std", base64.StdEncoding.EncodeToString(pub)},
+		{"base64-raw", base64.RawStdEncoding.EncodeToString(pub)},
+	} {
+		got, has, err := parseReleasePubKey(tc.raw)
+		if err != nil || !has || !bytes.Equal(got, pub) {
+			t.Errorf("%s: got (%x, %v, %v)", tc.name, got, has, err)
+		}
+	}
+}
+
+func TestParseTrustedHTTPSURL_ErrorsAndDoubleEncodedDot(t *testing.T) {
+	if _, _, err := parseTrustedHTTPSURL("://bad\x7f"); err == nil {
+		t.Error("expected parse error for malformed URL")
+	}
+	if err := checkAPIURL("https://api.github.com/repos/simonepelosi/vibez/releases/%252e%252e/tags"); err == nil {
+		t.Error("expected double-encoded dot segment to be rejected")
+	}
+	if err := checkAPIURL("https://api.github.com/repos/simonepelosi/vibez/releases/a%2fb"); err == nil {
+		t.Error("expected percent-encoded slash to be rejected")
+	}
+}
+
+func TestNewClientWithCheck_Redirects(t *testing.T) {
+	var hops int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		case "/once":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	// Single allowed redirect calls check and succeeds.
+	c := newClientWithCheck(time.Second, func(string) error {
+		hops++
+		return nil
+	})
+	resp, err := c.Get(srv.URL + "/once")
+	if err != nil {
+		t.Fatalf("redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if hops != 1 {
+		t.Errorf("hops = %d, want 1", hops)
+	}
+
+	// Redirect loop hits the 10-redirect limit.
+	resp, err = c.Get(srv.URL + "/loop")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Errorf("expected 10-redirect error, got %v", err)
+	}
+}
+
+func TestCheckAndUpdate_AndUpdateNow(t *testing.T) {
+	// Windows path sweeps aside binaries even when noUpdate is true.
+	t.Run("windows removes aside when noUpdate", func(t *testing.T) {
+		isolateCache(t)
+		exe := fakeExe(t, 0o755)
+		aside := asideName(exe)
+		if err := os.WriteFile(aside, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origGOOS := currentGOOS
+		currentGOOS = "windows"
+		t.Cleanup(func() { currentGOOS = origGOOS })
+
+		if got := CheckAndUpdate("v1.0.0", true, discard); got != "" {
+			t.Errorf("CheckAndUpdate(noUpdate=true) = %q, want empty", got)
+		}
+		if _, err := os.Stat(aside); !os.IsNotExist(err) {
+			t.Errorf("expected aside file to be removed, err=%v", err)
+		}
+	})
+
+	// Skips when already checked recently.
+	t.Run("skips within check interval", func(t *testing.T) {
+		isolateCache(t)
+		markChecked()
+		if got := CheckAndUpdate("v1.0.0", false, discard); got != "" {
+			t.Errorf("CheckAndUpdate within interval = %q, want empty", got)
+		}
+	})
+
+	// Runs update when due and UpdateNow runs immediately.
+	t.Run("runs CheckAndUpdate and UpdateNow", func(t *testing.T) {
+		isolateCache(t)
+		exe := fakeExe(t, 0o755)
+		srv := fakeReleases(t, "v2.0.0", true, []byte("updated-bin"))
+		defer srv.Close()
+
+		origAPI := releaseAPIURL
+		releaseAPIURL = srv.URL
+		t.Cleanup(func() { releaseAPIURL = origAPI })
+
+		wantExe, err := filepath.EvalSymlinks(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := CheckAndUpdate("v1.0.0", false, discard); got != wantExe {
+			t.Errorf("CheckAndUpdate = %q, want %q", got, wantExe)
+		}
+		res := UpdateNow("v1.0.0", true, discard)
+		if res.Outcome != OutcomeDisabled || res.Tag != "v2.0.0" {
+			t.Errorf("UpdateNow(noUpdate=true) = %+v", res)
+		}
+	})
+}
+
+func TestUpdate_AdditionalErrorPaths(t *testing.T) {
+	t.Run("invalid tag fails", func(t *testing.T) {
+		isolateCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "not-a-semver"})
+		}))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeFailed {
+			t.Errorf("Outcome = %v, want OutcomeFailed", got.Outcome)
+		}
+	})
+
+	t.Run("untrusted signature asset host aborts", func(t *testing.T) {
+		isolateCache(t)
+		fakeExe(t, 0o755)
+		assetName, _ := releaseArchive(t, []byte("new"))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			base := "http://" + r.Host
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v2.0.0", Assets: []ghAsset{
+				{Name: assetName, BrowserDownloadURL: base + "/asset"},
+				{Name: "checksums.txt", BrowserDownloadURL: base + "/checksums.txt"},
+				{Name: "checksums.txt.sig", BrowserDownloadURL: "http://evil.example/checksums.txt.sig"},
+			}})
+		}))
+		defer srv.Close()
+
+		origKey := releasePubKey
+		releasePubKey = strings.Repeat("a", 64)
+		t.Cleanup(func() { releasePubKey = origKey })
+
+		origCheck := assetURLCheck
+		assetURLCheck = func(u string) error {
+			if strings.Contains(u, "evil.example") {
+				return errors.New("untrusted sig host")
+			}
+			return nil
+		}
+		t.Cleanup(func() { assetURLCheck = origCheck })
+
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+
+	t.Run("selfPath failure returns OutcomeManual", func(t *testing.T) {
+		isolateCache(t)
+		origExec := executable
+		executable = func() (string, error) { return "", errors.New("no exe") }
+		t.Cleanup(func() { executable = origExec })
+
+		srv := fakeReleases(t, "v2.0.0", true, []byte("new"))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+
+	t.Run("mkdirTemp failure returns OutcomeManual", func(t *testing.T) {
+		isolateCache(t)
+		fakeExe(t, 0o755)
+		origMkdir := mkdirTemp
+		mkdirTemp = func(string, string) (string, error) { return "", errors.New("disk full") }
+		t.Cleanup(func() { mkdirTemp = origMkdir })
+
+		srv := fakeReleases(t, "v2.0.0", true, []byte("new"))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+
+	t.Run("corrupted archive extract failure returns OutcomeManual", func(t *testing.T) {
+		isolateCache(t)
+		fakeExe(t, 0o755)
+		assetName, _ := releaseAsset(runtime.GOOS, runtime.GOARCH)
+		badArchive := []byte("not a valid archive")
+		sum := sha256.Sum256(badArchive)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			base := "http://" + r.Host
+			switch r.URL.Path {
+			case "/checksums.txt":
+				_, _ = w.Write([]byte(hex.EncodeToString(sum[:]) + "  " + assetName + "\n"))
+			case "/asset":
+				_, _ = w.Write(badArchive)
+			default:
+				_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v2.0.0", Assets: []ghAsset{
+					{Name: "checksums.txt", BrowserDownloadURL: base + "/checksums.txt"},
+					{Name: assetName, BrowserDownloadURL: base + "/asset"},
+				}})
+			}
+		}))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+
+	t.Run("chmodFile failure returns OutcomeManual", func(t *testing.T) {
+		isolateCache(t)
+		fakeExe(t, 0o755)
+		origChmod := chmodFile
+		chmodFile = func(string, os.FileMode) error { return errors.New("chmod failed") }
+		t.Cleanup(func() { chmodFile = origChmod })
+
+		srv := fakeReleases(t, "v2.0.0", true, []byte("new"))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+
+	t.Run("readFileFn failure returns OutcomeManual", func(t *testing.T) {
+		isolateCache(t)
+		fakeExe(t, 0o755)
+		origRead := readFileFn
+		readFileFn = func(string) ([]byte, error) { return nil, errors.New("read failed") }
+		t.Cleanup(func() { readFileFn = origRead })
+
+		srv := fakeReleases(t, "v2.0.0", true, []byte("new"))
+		defer srv.Close()
+		if got := update(srv.URL, "v1.0.0", true, discard); got.Outcome != OutcomeManual {
+			t.Errorf("Outcome = %v, want OutcomeManual", got.Outcome)
+		}
+	})
+}
+
+func TestFetchAndDownload_ErrorPaths(t *testing.T) {
+	// fetchLatestRelease: bad URL, unreachable server, bad JSON.
+	if _, err := fetchLatestRelease("://bad-url"); err == nil {
+		t.Error("expected NewRequest error")
+	}
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	if _, err := fetchLatestRelease(closed.URL); err == nil {
+		t.Error("expected Do error for closed server")
+	}
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not-json"))
+	}))
+	defer badJSON.Close()
+	if _, err := fetchLatestRelease(badJSON.URL); err == nil {
+		t.Error("expected JSON decode error")
+	}
+
+	// downloadFile: assetURLCheck, bad URL, Do error, createFile error, close error, size limit.
+	t.Run("untrusted asset URLs rejected", func(t *testing.T) {
+		origCheck := assetURLCheck
+		assetURLCheck = checkAssetURL
+		t.Cleanup(func() { assetURLCheck = origCheck })
+
+		if err := downloadFile("http://evil.example/a", filepath.Join(t.TempDir(), "a")); err == nil {
+			t.Error("expected assetURLCheck error in downloadFile")
+		}
+		if _, err := fetchBounded("http://evil.example/a", 10); err == nil {
+			t.Error("expected assetURLCheck error in fetchBounded")
+		}
+	})
+
+	if err := downloadFile("://bad-url", filepath.Join(t.TempDir(), "a")); err == nil {
+		t.Error("expected NewRequest error in downloadFile")
+	}
+	if err := downloadFile(closed.URL, filepath.Join(t.TempDir(), "a")); err == nil {
+		t.Error("expected Do error in downloadFile")
+	}
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0123456789abcdef"))
+	}))
+	defer okSrv.Close()
+
+	if err := downloadFile(okSrv.URL, filepath.Join(t.TempDir(), "no-dir", "a")); err == nil {
+		t.Error("expected createFile error in downloadFile")
+	}
+
+	t.Run("downloadFile close error", func(t *testing.T) {
+		origCreate := createFile
+		createFile = func(string) (io.WriteCloser, error) {
+			return &failCloseWriter{closeErr: errors.New("close failed")}, nil
+		}
+		t.Cleanup(func() { createFile = origCreate })
+
+		err := downloadFile(okSrv.URL, filepath.Join(t.TempDir(), "a"))
+		if err == nil || !strings.Contains(err.Error(), "close failed") {
+			t.Errorf("expected close error in downloadFile, got %v", err)
+		}
+	})
+
+	t.Run("downloadFile size limit", func(t *testing.T) {
+		origLimit := maxDownloadBytes
+		maxDownloadBytes = 8
+		t.Cleanup(func() { maxDownloadBytes = origLimit })
+
+		err := downloadFile(okSrv.URL, filepath.Join(t.TempDir(), "a"))
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Errorf("expected size limit error in downloadFile, got %v", err)
+		}
+	})
+
+	// fetchBounded: bad URL, Do error, non-200, read error, exceeds limit.
+	if _, err := fetchBounded("://bad-url", 10); err == nil {
+		t.Error("expected NewRequest error in fetchBounded")
+	}
+	if _, err := fetchBounded(closed.URL, 10); err == nil {
+		t.Error("expected Do error in fetchBounded")
+	}
+	errStatus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer errStatus.Close()
+	if _, err := fetchBounded(errStatus.URL, 10); err == nil {
+		t.Error("expected non-200 error in fetchBounded")
+	}
+	if _, err := fetchBounded(okSrv.URL, 4); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("expected size limit error in fetchBounded, got %v", err)
+	}
+
+	truncatedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, hjErr := hj.Hijack()
+			if hjErr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer truncatedSrv.Close()
+	if _, err := fetchBounded(truncatedSrv.URL, 1024); err == nil {
+		t.Error("expected read error on truncated HTTP body")
+	}
+}
+
+func TestVerifyChecksums_ErrorPaths(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/fail":
+			w.WriteHeader(http.StatusInternalServerError)
+		case mode == "missing":
+			_, _ = w.Write([]byte("abc  other.tar.gz\n"))
+		case mode == "badhex":
+			_, _ = w.Write([]byte(strings.Repeat("z", 64) + "  asset.tar.gz\n"))
+		case mode == "validhex":
+			_, _ = w.Write([]byte(strings.Repeat("a", 64) + "  asset.tar.gz\n"))
+		}
+	}))
+	defer srv.Close()
+
+	// fetchBounded(checksumURL) fails.
+	if err := verifyChecksums("any", "asset.tar.gz", srv.URL+"/fail", ""); err == nil {
+		t.Error("expected checksum fetch failure")
+	}
+
+	// Signature required: empty sigURL and failing sigURL fetch.
+	origKey := releasePubKey
+	releasePubKey = hex.EncodeToString(pub)
+	t.Cleanup(func() { releasePubKey = origKey })
+
+	mode = "missing"
+	if err := verifyChecksums("any", "asset.tar.gz", srv.URL+"/checksums", ""); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Errorf("expected missing signature error, got %v", err)
+	}
+	if err := verifyChecksums("any", "asset.tar.gz", srv.URL+"/checksums", srv.URL+"/fail"); err == nil || !strings.Contains(err.Error(), "fetching checksum signature") {
+		t.Errorf("expected signature fetch error, got %v", err)
+	}
+	releasePubKey = ""
+
+	// Asset not found in checksums.txt.
+	mode = "missing"
+	if err := verifyChecksums("any", "asset.tar.gz", srv.URL+"/checksums", ""); err == nil {
+		t.Error("expected missing asset checksum error")
+	}
+
+	// Malformed hex in checksums.txt.
+	mode = "badhex"
+	if err := verifyChecksums("any", "asset.tar.gz", srv.URL+"/checksums", ""); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Errorf("expected malformed checksum error, got %v", err)
+	}
+
+	// Missing archive file (os.Open error).
+	mode = "validhex"
+	if err := verifyChecksums(filepath.Join(t.TempDir(), "missing"), "asset.tar.gz", srv.URL+"/checksums", ""); err == nil {
+		t.Error("expected os.Open error")
+	}
+
+	// Directory as archivePath (os.Open succeeds, io.Copy fails with EISDIR).
+	if err := verifyChecksums(t.TempDir(), "asset.tar.gz", srv.URL+"/checksums", ""); err == nil {
+		t.Error("expected io.Copy error when reading directory")
+	}
+}
+
+func TestExtractAndWriteBinary_ErrorPaths(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "vibez")
+
+	// extractTarGzBinary: open error, gzip error, corrupt tar error, oversized header.
+	if err := extractTarGzBinary(filepath.Join(t.TempDir(), "missing.tar.gz"), "vibez", dst); err == nil {
+		t.Error("expected open error")
+	}
+	plain := filepath.Join(t.TempDir(), "plain.tar.gz")
+	if err := os.WriteFile(plain, []byte("not gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarGzBinary(plain, "vibez", dst); err == nil {
+		t.Error("expected gzip error")
+	}
+
+	var corruptBuf bytes.Buffer
+	gw := gzip.NewWriter(&corruptBuf)
+	_, _ = gw.Write([]byte("not a valid tar archive header at all"))
+	_ = gw.Close()
+	corruptTar := filepath.Join(t.TempDir(), "corrupt.tar.gz")
+	if err := os.WriteFile(corruptTar, corruptBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarGzBinary(corruptTar, "vibez", dst); err == nil {
+		t.Error("expected tar.Next error")
+	}
+
+	var bigTarBuf bytes.Buffer
+	gw = gzip.NewWriter(&bigTarBuf)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "vibez",
+		Typeflag: tar.TypeReg,
+		Size:     maxBinarySize + 1,
+		Mode:     0o755,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = gw.Close()
+	bigTar := filepath.Join(t.TempDir(), "big.tar.gz")
+	if err := os.WriteFile(bigTar, bigTarBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarGzBinary(bigTar, "vibez", dst); err == nil || !strings.Contains(err.Error(), "over the") {
+		t.Errorf("expected oversized tar entry error, got %v", err)
+	}
+
+	// extractZipBinary: open reader error, unsupported method (zf.Open error), rc.Close error.
+	if err := extractZipBinary(filepath.Join(t.TempDir(), "missing.zip"), "vibez.exe", dst); err == nil {
+		t.Error("expected zip.OpenReader error")
+	}
+	var badAlgoBuf bytes.Buffer
+	zw := zip.NewWriter(&badAlgoBuf)
+	rawW, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "vibez.exe",
+		Method:             99,
+		CompressedSize64:   1,
+		UncompressedSize64: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawW.Write([]byte{0})
+	_ = zw.Close()
+	badAlgoZip := filepath.Join(t.TempDir(), "badalgo.zip")
+	if err := os.WriteFile(badAlgoZip, badAlgoBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractZipBinary(badAlgoZip, "vibez.exe", dst); err == nil {
+		t.Error("expected zf.Open error for unsupported compression method")
+	}
+
+	goodZip := filepath.Join(t.TempDir(), "good.zip")
+	if err := os.WriteFile(goodZip, zipOf(t, "vibez.exe", []byte("MZ")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("zip entry close error", func(t *testing.T) {
+		origOpenZip := openZipEntry
+		openZipEntry = func(*zip.File) (io.ReadCloser, error) {
+			return &failCloseReader{Reader: strings.NewReader("MZ"), closeErr: errors.New("zip close failed")}, nil
+		}
+		t.Cleanup(func() { openZipEntry = origOpenZip })
+
+		if err := extractZipBinary(goodZip, "vibez.exe", dst); err == nil || !strings.Contains(err.Error(), "zip close failed") {
+			t.Errorf("expected zip rc.Close error, got %v", err)
+		}
+	})
+
+	// writeBinary: createFile error, io.Copy error, close error, size limit error.
+	if err := writeBinary(filepath.Join(t.TempDir(), "no-dir", "bin"), strings.NewReader("abc")); err == nil {
+		t.Error("expected createFile error")
+	}
+	if err := writeBinary(dst, errReader{err: errors.New("stream broken")}); err == nil {
+		t.Error("expected io.Copy error")
+	}
+	t.Run("writeBinary close error", func(t *testing.T) {
+		origCreate := createFile
+		createFile = func(string) (io.WriteCloser, error) {
+			return &failCloseWriter{closeErr: errors.New("out close failed")}, nil
+		}
+		t.Cleanup(func() { createFile = origCreate })
+
+		if err := writeBinary(dst, strings.NewReader("abc")); err == nil || !strings.Contains(err.Error(), "out close failed") {
+			t.Errorf("expected writeBinary close error, got %v", err)
+		}
+	})
+
+	t.Run("writeBinary size limit", func(t *testing.T) {
+		origBinLimit := maxBinaryBytes
+		maxBinaryBytes = 4
+		t.Cleanup(func() { maxBinaryBytes = origBinLimit })
+
+		if err := writeBinary(dst, strings.NewReader("0123456789")); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Errorf("expected writeBinary limit error, got %v", err)
+		}
+	})
+}
+
+func TestCanReplace_ReadOnlyDir(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "vibez")
+	if err := os.WriteFile(exe, []byte("bin"), 0o755); err != nil { //nolint:gosec // test fixture
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil { //nolint:gosec // test read-only dir
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) //nolint:gosec // restore dir permissions for cleanup
+
+	if canReplace(exe) {
+		t.Error("canReplace should return false when parent directory is not writable")
+	}
+}
+
+func TestInstallBinary_ErrorsAndWindowsPath(t *testing.T) {
+	if err := installBinary(filepath.Join(t.TempDir(), "no-dir", "vibez"), []byte("x")); err == nil {
+		t.Error("expected createTempFile error")
+	}
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "vibez")
+	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil { //nolint:gosec // test fixture
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sf   *fakeStagedFile
+	}{
+		{"chmod", &fakeStagedFile{name: filepath.Join(dir, "s1"), chmodErr: errors.New("chmod")}},
+		{"write", &fakeStagedFile{name: filepath.Join(dir, "s2"), writeErr: errors.New("write")}},
+		{"sync", &fakeStagedFile{name: filepath.Join(dir, "s3"), syncErr: errors.New("sync")}},
+		{"close", &fakeStagedFile{name: filepath.Join(dir, "s4"), closeErr: errors.New("close")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origCreateTemp := createTempFile
+			createTempFile = func(string, string) (stagedFile, error) { return tc.sf, nil }
+			t.Cleanup(func() { createTempFile = origCreateTemp })
+
+			if err := installBinary(exe, []byte("new")); err == nil {
+				t.Errorf("%s: expected error", tc.name)
+			}
+		})
+	}
+
+	// Windows installBinary path uses replaceRunningExe.
+	origGOOS := currentGOOS
+	currentGOOS = "windows"
+	t.Cleanup(func() { currentGOOS = origGOOS })
+	if err := installBinary(exe, []byte("win-new")); err != nil {
+		t.Fatalf("windows installBinary failed: %v", err)
+	}
+	if got := readFile(t, exe); got != "win-new" {
+		t.Errorf("exe = %q, want win-new", got)
+	}
+}
+
+func TestSharingViolationRetryAndReplaceErrors(t *testing.T) {
+	if isSharingViolation(winSharingViolation) {
+		t.Error("non-windows should not report sharing violation")
+	}
+
+	origGOOS := currentGOOS
+	origSleep := sleepFn
+	currentGOOS = "windows"
+	sleepFn = func(time.Duration) {}
+	t.Cleanup(func() {
+		currentGOOS = origGOOS
+		sleepFn = origSleep
+	})
+
+	if isSharingViolation(nil) {
+		t.Error("nil error should not be sharing violation")
+	}
+	if !isSharingViolation(winSharingViolation) || !isSharingViolation(winLockViolation) {
+		t.Error("expected windows sharing/lock errno to be detected")
+	}
+	if isSharingViolation(errors.New("other")) {
+		t.Error("generic error should not be sharing violation")
+	}
+
+	// Transient sharing violation succeeds on 3rd attempt.
+	t.Run("transient sharing violation retries and succeeds", func(t *testing.T) {
+		attempts := 0
+		origRename := rename
+		rename = func(src, dst string) error {
+			attempts++
+			if attempts < 3 {
+				return &os.LinkError{Op: "rename", Old: src, New: dst, Err: winSharingViolation}
+			}
+			return nil
+		}
+		t.Cleanup(func() { rename = origRename })
+
+		if err := renameWithSharingRetry("a", "b"); err != nil || attempts != 3 {
+			t.Errorf("transient retry = (%v, attempts=%d), want (nil, 3)", err, attempts)
+		}
+	})
+
+	// Persistent lock violation exhausts all 20 attempts.
+	t.Run("persistent lock violation exhausts retries", func(t *testing.T) {
+		attempts := 0
+		origRename := rename
+		rename = func(src, dst string) error {
+			attempts++
+			return &os.LinkError{Op: "rename", Old: src, New: dst, Err: winLockViolation}
+		}
+		t.Cleanup(func() { rename = origRename })
+
+		if err := renameWithSharingRetry("a", "b"); err == nil || attempts != 20 {
+			t.Errorf("exhausted retry = (%v, attempts=%d), want (err, 20)", err, attempts)
+		}
+	})
+
+	// replaceRunningExe fails moving running binary aside.
+	exe, staged := stageReplacement(t)
+	failRename(t, func(src string) bool { return src == exe })
+	if err := replaceRunningExe(staged, exe); err == nil || !strings.Contains(err.Error(), "moving the running binary aside") {
+		t.Errorf("expected move-aside error, got %v", err)
+	}
+
+	// removeAside on nonexistent directory is a safe no-op.
+	removeAside(filepath.Join(t.TempDir(), "no-such-dir", "vibez.exe"))
+}
+
+func TestParseVersionAndCacheErrors(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"v",
+		"v" + strings.Repeat("1", 33),
+		"1..2",
+		"9999999999999999999999999999.0.0",
+	} {
+		if _, ok := parseVersion(bad); ok {
+			t.Errorf("parseVersion(%q) = ok, want false", bad)
+		}
+	}
+
+	// cacheDir fallback when env vars for os.UserCacheDir are unset.
+	t.Run("cacheDir fallback", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("LocalAppData", "")
+		t.Setenv("LOCALAPPDATA", "")
+		got := cacheDir()
+		if !strings.HasSuffix(got, filepath.Join(".cache", "vibez")) {
+			t.Errorf("cacheDir() = %q, want suffix .cache/vibez", got)
+		}
+	})
+
+	// markChecked when os.MkdirAll fails (regular file blocks cacheDir).
+	t.Run("markChecked mkdir failure", func(t *testing.T) {
+		isolateCache(t)
+		dir := cacheDir()
+		if err := os.MkdirAll(filepath.Dir(dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir, []byte("file-blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markChecked()
+	})
+
+	// markChecked when os.OpenFile fails (directory exists at stamp path).
+	t.Run("markChecked open failure", func(t *testing.T) {
+		isolateCache(t)
+		stampDir := filepath.Join(cacheDir(), "last_update_check")
+		if err := os.MkdirAll(stampDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		markChecked()
 	})
 }

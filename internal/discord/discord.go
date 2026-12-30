@@ -17,6 +17,8 @@ const DefaultClientID = "1553056382482129088"
 // reconnectCooldown is the time to wait before retrying to connect after a failure.
 const reconnectCooldown = 15 * time.Second
 
+var dialIPC = DialIPC
+
 // Service maintains the Discord Rich Presence session.
 type Service struct {
 	clientID string
@@ -117,7 +119,7 @@ func (s *Service) Update(st player.State) {
 		Nonce: nonce,
 	}
 
-	payload, err := json.Marshal(cmd)
+	payload, err := jsonMarshal(cmd)
 	if err != nil {
 		s.log(fmt.Sprintf("marshal error: %v", err))
 		return
@@ -153,7 +155,7 @@ func (s *Service) ensureConnected() error {
 		return ErrClosed
 	}
 
-	ipc, err := DialIPC()
+	ipc, err := dialIPC()
 	if err != nil {
 		s.lastConnErr = time.Now()
 		return err

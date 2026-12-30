@@ -18,11 +18,20 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/simone-vibes/vibez/internal/config"
+)
+
+var (
+	stdout     io.Writer = os.Stdout
+	stderr     io.Writer = os.Stderr
+	osExit               = os.Exit
+	saveConfig           = func(cfg *config.Config, path string) error { return cfg.Save(path) }
+	signToken            = func(tok *jwt.Token, key *ecdsa.PrivateKey) (string, error) { return tok.SignedString(key) }
 )
 
 func main() {
@@ -40,7 +49,7 @@ func main() {
 	}
 
 	if !*write {
-		fmt.Print(signed)
+		_, _ = fmt.Fprint(stdout, signed)
 		return
 	}
 
@@ -49,11 +58,11 @@ func main() {
 		fatalf("loading config: %v", err)
 	}
 	cfg.AppleDeveloperToken = signed
-	if err := cfg.Save(*configPath); err != nil {
+	if err := saveConfig(cfg, *configPath); err != nil {
 		fatalf("saving config: %v", err)
 	}
 	path, _ := config.ConfigPath(*configPath)
-	fmt.Fprintf(os.Stderr, "wrote developer token to %s\n", path)
+	_, _ = fmt.Fprintf(stderr, "wrote developer token to %s\n", path)
 }
 
 // tokenTTL is how long a generated developer token stays valid.
@@ -83,7 +92,7 @@ func generateToken(keyID, teamID, privateKeyPEM string) (string, error) {
 		"exp": now.Add(tokenTTL).Unix(),
 	}
 
-	signed, err := token.SignedString(ecKey)
+	signed, err := signToken(token, ecKey)
 	if err != nil {
 		return "", fmt.Errorf("signing token: %w", err)
 	}
@@ -123,6 +132,6 @@ func mustEnv(key string) string {
 }
 
 func fatalf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "gen-devtoken: "+format+"\n", args...)
-	os.Exit(1)
+	_, _ = fmt.Fprintf(stderr, "gen-devtoken: "+format+"\n", args...)
+	osExit(1)
 }

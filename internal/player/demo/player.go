@@ -17,6 +17,8 @@ import (
 // tracks is the local alias for the shared demo track list.
 var tracks = demodp.Tracks
 
+var tickInterval = time.Second
+
 // Player is the demo Player implementation.
 type Player struct {
 	mu    sync.RWMutex
@@ -51,7 +53,7 @@ func New() *Player {
 // run advances the playback position every second while playing.
 func (p *Player) run() {
 	defer close(p.done)
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
 		select {

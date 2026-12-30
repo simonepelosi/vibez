@@ -1,16 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"flag"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/simone-vibes/vibez/internal/config"
 )
 
 // generateTestKey creates an ephemeral ECDSA P-256 key and returns it as PEM.
@@ -256,5 +263,209 @@ func TestMustEnv_ReturnsValue(t *testing.T) {
 	got := mustEnv("TEST_GEN_DEVTOKEN_VAR")
 	if got != "test-value-123" {
 		t.Errorf("mustEnv = %q, want %q", got, "test-value-123")
+	}
+}
+
+type exitPanic int
+
+func setupMainTest(t *testing.T, args ...string) (*bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	origStdout := stdout
+	origStderr := stderr
+	origExit := osExit
+	origFlagSet := flag.CommandLine
+	origArgs := os.Args
+
+	stdout = &outBuf
+	stderr = &errBuf
+	osExit = func(code int) { panic(exitPanic(code)) }
+	flag.CommandLine = flag.NewFlagSet("gen-devtoken", flag.ContinueOnError)
+	os.Args = append([]string{"gen-devtoken"}, args...)
+
+	t.Cleanup(func() {
+		stdout = origStdout
+		stderr = origStderr
+		osExit = origExit
+		flag.CommandLine = origFlagSet
+		os.Args = origArgs
+	})
+	return &outBuf, &errBuf
+}
+
+func runExpectExit(t *testing.T, fn func()) int {
+	t.Helper()
+	var code int
+	exited := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ep, ok := r.(exitPanic)
+				if !ok {
+					panic(r)
+				}
+				code = int(ep)
+				exited = true
+			}
+		}()
+		fn()
+	}()
+	if !exited {
+		t.Fatal("expected osExit to be called")
+	}
+	return code
+}
+
+func TestParsePrivateKey_NonECDSAPkcs8Rejected(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshalling ed25519 key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+
+	_, err = parsePrivateKey(string(pemBytes))
+	if err == nil || !strings.Contains(err.Error(), "not ECDSA") {
+		t.Fatalf("parsePrivateKey(ed25519) = %v, want error containing 'not ECDSA'", err)
+	}
+}
+
+func TestGenerateToken_SignError(t *testing.T) {
+	_, pemStr := generateTestKey(t)
+	origSign := signToken
+	signToken = func(*jwt.Token, *ecdsa.PrivateKey) (string, error) {
+		return "", errors.New("boom")
+	}
+	t.Cleanup(func() { signToken = origSign })
+
+	_, err := generateToken("KEYID12345", "TEAMID1234", pemStr)
+	if err == nil || !strings.Contains(err.Error(), "signing token: boom") {
+		t.Fatalf("generateToken = %v, want signing error", err)
+	}
+}
+
+func TestMustEnv_MissingExits(t *testing.T) {
+	_, errBuf := setupMainTest(t)
+	t.Setenv("TEST_GEN_DEVTOKEN_MISSING", "")
+
+	code := runExpectExit(t, func() {
+		_ = mustEnv("TEST_GEN_DEVTOKEN_MISSING")
+	})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "TEST_GEN_DEVTOKEN_MISSING") {
+		t.Errorf("stderr = %q, want missing var name", errBuf.String())
+	}
+}
+
+func TestMain_PrintsTokenToStdout(t *testing.T) {
+	key, pemStr := generateTestKey(t)
+	t.Setenv("APPLE_KEY_ID", "KEYID12345")
+	t.Setenv("APPLE_TEAM_ID", "TEAMID1234")
+	t.Setenv("APPLE_PRIVATE_KEY", pemStr)
+
+	outBuf, errBuf := setupMainTest(t)
+	main()
+
+	if errBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", errBuf.String())
+	}
+	parsed, err := jwt.Parse(outBuf.String(), func(*jwt.Token) (any, error) {
+		return &key.PublicKey, nil
+	})
+	if err != nil || !parsed.Valid {
+		t.Fatalf("stdout token invalid: err=%v token=%q", err, outBuf.String())
+	}
+}
+
+func TestMain_GenerateTokenErrorExits(t *testing.T) {
+	t.Setenv("APPLE_KEY_ID", "KEYID12345")
+	t.Setenv("APPLE_TEAM_ID", "TEAMID1234")
+	t.Setenv("APPLE_PRIVATE_KEY", "invalid-pem")
+
+	_, errBuf := setupMainTest(t)
+	code := runExpectExit(t, main)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "parsing private key") {
+		t.Errorf("stderr = %q, want parsing private key error", errBuf.String())
+	}
+}
+
+func TestMain_WriteConfigSuccess(t *testing.T) {
+	key, pemStr := generateTestKey(t)
+	t.Setenv("APPLE_KEY_ID", "KEYID12345")
+	t.Setenv("APPLE_TEAM_ID", "TEAMID1234")
+	t.Setenv("APPLE_PRIVATE_KEY", pemStr)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	outBuf, errBuf := setupMainTest(t, "-write", "-config", cfgPath)
+	main()
+
+	if outBuf.Len() != 0 {
+		t.Fatalf("unexpected stdout with -write: %q", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "wrote developer token to "+cfgPath) {
+		t.Errorf("stderr = %q, want confirmation message for %s", errBuf.String(), cfgPath)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	parsed, err := jwt.Parse(cfg.AppleDeveloperToken, func(*jwt.Token) (any, error) {
+		return &key.PublicKey, nil
+	})
+	if err != nil || !parsed.Valid {
+		t.Fatalf("saved developer token invalid: %v", err)
+	}
+}
+
+func TestMain_WriteConfigLoadErrorExits(t *testing.T) {
+	_, pemStr := generateTestKey(t)
+	t.Setenv("APPLE_KEY_ID", "KEYID12345")
+	t.Setenv("APPLE_TEAM_ID", "TEAMID1234")
+	t.Setenv("APPLE_PRIVATE_KEY", pemStr)
+
+	cfgPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(cfgPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, errBuf := setupMainTest(t, "-write", "-config", cfgPath)
+	code := runExpectExit(t, main)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "loading config:") {
+		t.Errorf("stderr = %q, want loading config error", errBuf.String())
+	}
+}
+
+func TestMain_WriteConfigSaveErrorExits(t *testing.T) {
+	_, pemStr := generateTestKey(t)
+	t.Setenv("APPLE_KEY_ID", "KEYID12345")
+	t.Setenv("APPLE_TEAM_ID", "TEAMID1234")
+	t.Setenv("APPLE_PRIVATE_KEY", pemStr)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	origSave := saveConfig
+	saveConfig = func(*config.Config, string) error {
+		return errors.New("disk full")
+	}
+	t.Cleanup(func() { saveConfig = origSave })
+
+	_, errBuf := setupMainTest(t, "-write", "-config", cfgPath)
+	code := runExpectExit(t, main)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "saving config: disk full") {
+		t.Errorf("stderr = %q, want saving config error", errBuf.String())
 	}
 }

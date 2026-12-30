@@ -296,3 +296,132 @@ func TestProvider_GetSongRating_ReturnsNone(t *testing.T) {
 		t.Errorf("GetSongRating() = %d, want RatingNone (demo is never rated)", rating)
 	}
 }
+
+// --- GetArtistAlbums ---
+
+func TestProvider_GetArtistAlbums(t *testing.T) {
+	p := newProvider()
+	albums, err := p.GetArtistAlbums(t.Context(), "dar-Frank Ocean")
+	if err != nil {
+		t.Fatalf("GetArtistAlbums: %v", err)
+	}
+	want := []string{"Blonde", "channel ORANGE", "nostalgia, ULTRA"}
+	if len(albums) != len(want) {
+		t.Fatalf("GetArtistAlbums(Frank Ocean) = %d albums (%+v), want %d", len(albums), albums, len(want))
+	}
+	for i, title := range want {
+		if albums[i].Title != title {
+			t.Errorf("albums[%d].Title = %q, want %q", i, albums[i].Title, title)
+		}
+	}
+
+	// Deduplicates multiple tracks from the same album.
+	gambino, err := p.GetArtistAlbums(t.Context(), "dar-Childish Gambino")
+	if err != nil {
+		t.Fatalf("GetArtistAlbums(Childish Gambino): %v", err)
+	}
+	if len(gambino) != 1 || gambino[0].Title != "Awaken, My Love!" {
+		t.Errorf("GetArtistAlbums(Childish Gambino) = %+v, want 1 album", gambino)
+	}
+
+	unknown, err := p.GetArtistAlbums(t.Context(), "dar-Nobody")
+	if err != nil {
+		t.Fatalf("GetArtistAlbums(Nobody): %v", err)
+	}
+	if len(unknown) != 0 {
+		t.Errorf("GetArtistAlbums(Nobody) = %+v, want empty", unknown)
+	}
+}
+
+// --- GetLibraryAlbumTracks & GetCatalogPlaylistTracks ---
+
+func TestProvider_GetLibraryAlbumTracks_ReturnsCopy(t *testing.T) {
+	p := newProvider()
+	tracks, err := p.GetLibraryAlbumTracks(t.Context(), "da-d1")
+	if err != nil {
+		t.Fatalf("GetLibraryAlbumTracks: %v", err)
+	}
+	if len(tracks) != len(demo.Tracks) {
+		t.Fatalf("len(tracks) = %d, want %d", len(tracks), len(demo.Tracks))
+	}
+	tracks[0].Title = "mutated"
+	tracks2, err := p.GetLibraryAlbumTracks(t.Context(), "da-d1")
+	if err != nil {
+		t.Fatalf("GetLibraryAlbumTracks (2nd): %v", err)
+	}
+	if tracks2[0].Title == "mutated" {
+		t.Error("GetLibraryAlbumTracks returned shared slice")
+	}
+}
+
+func TestProvider_GetCatalogPlaylistTracks_ReturnsCopy(t *testing.T) {
+	p := newProvider()
+	tracks, err := p.GetCatalogPlaylistTracks(t.Context(), "pl.demo")
+	if err != nil {
+		t.Fatalf("GetCatalogPlaylistTracks: %v", err)
+	}
+	if len(tracks) != len(demo.Tracks) {
+		t.Fatalf("len(tracks) = %d, want %d", len(tracks), len(demo.Tracks))
+	}
+	tracks[0].Title = "mutated"
+	tracks2, err := p.GetCatalogPlaylistTracks(t.Context(), "pl.demo")
+	if err != nil {
+		t.Fatalf("GetCatalogPlaylistTracks (2nd): %v", err)
+	}
+	if tracks2[0].Title == "mutated" {
+		t.Error("GetCatalogPlaylistTracks returned shared slice")
+	}
+}
+
+// --- AddToPlaylist ---
+
+func TestProvider_AddToPlaylist_NoError(t *testing.T) {
+	p := newProvider()
+	if err := p.AddToPlaylist(t.Context(), "dp1", "d1"); err != nil {
+		t.Fatalf("AddToPlaylist: %v", err)
+	}
+}
+
+// --- GetStationTracks ---
+
+func TestProvider_GetStationTracks_ExcludesSeed(t *testing.T) {
+	p := newProvider()
+	tracks, err := p.GetStationTracks(t.Context(), "d1")
+	if err != nil {
+		t.Fatalf("GetStationTracks: %v", err)
+	}
+	if len(tracks) != len(demo.Tracks)-1 {
+		t.Fatalf("len(tracks) = %d, want %d", len(tracks), len(demo.Tracks)-1)
+	}
+	for _, tr := range tracks {
+		if tr.ID == "d1" {
+			t.Error("GetStationTracks included the seed track d1")
+		}
+	}
+
+	all, err := p.GetStationTracks(t.Context(), "unknown-seed")
+	if err != nil {
+		t.Fatalf("GetStationTracks(unknown): %v", err)
+	}
+	if len(all) != len(demo.Tracks) {
+		t.Fatalf("len(all) = %d, want %d", len(all), len(demo.Tracks))
+	}
+}
+
+// --- GetRecommendations ---
+
+func TestProvider_GetRecommendations(t *testing.T) {
+	p := newProvider()
+	groups, err := p.GetRecommendations(t.Context())
+	if err != nil {
+		t.Fatalf("GetRecommendations: %v", err)
+	}
+	if len(groups) != 3 {
+		t.Fatalf("len(groups) = %d, want 3", len(groups))
+	}
+	for i, g := range groups {
+		if g.Title == "" || len(g.Items) == 0 {
+			t.Errorf("group[%d] = %+v, want non-empty title and items", i, g)
+		}
+	}
+}

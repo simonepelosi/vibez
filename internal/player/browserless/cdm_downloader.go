@@ -29,11 +29,24 @@ import (
 	"time"
 )
 
-const (
-	maxManifestBytes  = 1 << 20  // 1 MiB
-	maxCRXHeaderBytes = 1 << 20  // 1 MiB
-	maxCRXBytes       = 64 << 20 // 64 MiB
-	maxCDMBytes       = 64 << 20 // 64 MiB
+var (
+	maxManifestBytes  = 1 << 20            // 1 MiB
+	maxCRXHeaderBytes = uint32(1 << 20)    // 1 MiB
+	maxCRXBytes       = int64(64 << 20)    // 64 MiB
+	maxCDMBytes       = int64(64 << 20)    // 64 MiB
+	minCDMBytes       = int64(1024 * 1024) // 1 MiB
+
+	cdmGOOS          = runtime.GOOS
+	cdmGOARCH        = runtime.GOARCH
+	cdmHTTPTransport http.RoundTripper
+
+	osCreateTemp   = os.CreateTemp
+	fileStat       = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+	fileChmod      = func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) }
+	fileSync       = func(f *os.File) error { return f.Sync() }
+	fileClose      = func(f *os.File) error { return f.Close() }
+	fileCopy       = io.Copy
+	fileCopyBuffer = io.CopyBuffer
 )
 
 // widevineCRXID is the decoded 16-byte Chrome extension ID for Widevine CDM
@@ -106,17 +119,25 @@ func isAllowedManifestHost(rawURL string) bool {
 	return isAllowedHTTPSHost(rawURL, "raw.githubusercontent.com", "objects.githubusercontent.com", "hg.mozilla.org")
 }
 
-func isValidSHA512Hex(s string) bool {
+func parseSHA512Hex(s string) ([]byte, bool) {
 	if len(s) != 128 {
-		return false
+		return nil, false
 	}
 	b, err := hex.DecodeString(s)
-	return err == nil && len(b) == 64
+	if err != nil || len(b) != 64 {
+		return nil, false
+	}
+	return b, true
+}
+
+func isValidSHA512Hex(s string) bool {
+	_, ok := parseSHA512Hex(s)
+	return ok
 }
 
 // CanDownloadCDM reports whether the current OS and architecture have a known Widevine package.
 func CanDownloadCDM() bool {
-	key := fmt.Sprintf("%s_%s", runtime.GOOS, runtime.GOARCH)
+	key := fmt.Sprintf("%s_%s", cdmGOOS, cdmGOARCH)
 	_, ok := fallbackCDNs[key]
 	return ok
 }
@@ -128,10 +149,10 @@ func Available() bool {
 
 // resolveDownloadSpec resolves the official Google CDN download URL and SHA-512 hash for the current platform.
 func resolveDownloadSpec(ctx context.Context) (cdmPackageSpec, error) {
-	platformKey := fmt.Sprintf("%s_%s", runtime.GOOS, runtime.GOARCH)
+	platformKey := fmt.Sprintf("%s_%s", cdmGOOS, cdmGOARCH)
 	fallbackSpec, supported := fallbackCDNs[platformKey]
 	if !supported {
-		return cdmPackageSpec{}, fmt.Errorf("widevine cdm download not supported for %s/%s", runtime.GOOS, runtime.GOARCH)
+		return cdmPackageSpec{}, fmt.Errorf("widevine cdm download not supported for %s/%s", cdmGOOS, cdmGOARCH)
 	}
 
 	mozKey, hasMozKey := mozillaPlatformKeys[platformKey]
@@ -140,7 +161,8 @@ func resolveDownloadSpec(ctx context.Context) (cdmPackageSpec, error) {
 	}
 
 	client := &http.Client{
-		Timeout: 8 * time.Second,
+		Timeout:   8 * time.Second,
+		Transport: cdmHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects fetching widevine manifest")
@@ -163,7 +185,7 @@ func resolveDownloadSpec(ctx context.Context) (cdmPackageSpec, error) {
 			}
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxManifestBytes)+1))
 		_ = resp.Body.Close()
 		if readErr != nil || len(body) > maxManifestBytes {
 			continue
@@ -220,12 +242,9 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 	if err != nil {
 		return "", err
 	}
-	if !isValidSHA512Hex(spec.sha512) {
+	wantDigest, ok := parseSHA512Hex(spec.sha512)
+	if !ok {
 		return "", errors.New("missing or malformed expected widevine CRX3 SHA-512 digest")
-	}
-	wantDigest, err := hex.DecodeString(spec.sha512)
-	if err != nil || len(wantDigest) != 64 {
-		return "", errors.New("invalid expected widevine CRX3 SHA-512 digest")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0750); err != nil {
@@ -244,7 +263,8 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 	}
 
 	client := &http.Client{
-		Timeout: 60 * time.Second,
+		Timeout:   60 * time.Second,
+		Transport: cdmHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects downloading widevine cdm")
@@ -265,7 +285,7 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 		return "", fmt.Errorf("downloading widevine cdm failed (HTTP %d)", resp.StatusCode)
 	}
 
-	tmpCRX, err := os.CreateTemp(filepath.Dir(destPath), "widevine-*.crx3")
+	tmpCRX, err := osCreateTemp(filepath.Dir(destPath), "widevine-*.crx3")
 	if err != nil {
 		return "", fmt.Errorf("creating temp file for cdm download: %w", err)
 	}
@@ -276,7 +296,7 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 	}()
 
 	hasher := sha512.New()
-	written, err := io.Copy(io.MultiWriter(tmpCRX, hasher), io.LimitReader(resp.Body, maxCRXBytes+1))
+	written, err := fileCopy(io.MultiWriter(tmpCRX, hasher), io.LimitReader(resp.Body, maxCRXBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("reading cdm package: %w", err)
 	}
@@ -286,7 +306,7 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 	if spec.fileSize > 0 && written != spec.fileSize {
 		return "", fmt.Errorf("downloaded CRX3 size mismatch: got %d, want %d", written, spec.fileSize)
 	}
-	if err := tmpCRX.Close(); err != nil {
+	if err := fileClose(tmpCRX); err != nil {
 		return "", fmt.Errorf("closing cdm temp package: %w", err)
 	}
 
@@ -299,7 +319,7 @@ func DownloadCDM(ctx context.Context, destPath string, progress ...func(string))
 	}
 
 	report(fmt.Sprintf("Extracting %s...", filepath.Base(destPath)))
-	if err := extractLibraryFromCRXWithCheck(tmpCRXPath, destPath, 1024*1024, true); err != nil {
+	if err := extractLibraryFromCRXWithCheck(tmpCRXPath, destPath, minCDMBytes, true); err != nil {
 		return "", fmt.Errorf("extracting cdm library: %w", err)
 	}
 
@@ -340,10 +360,10 @@ func extractCDMFromCRX3(crx []byte) ([]byte, error) {
 			if readErr != nil {
 				return nil, readErr
 			}
-			if len(data) > maxCDMBytes {
+			if int64(len(data)) > maxCDMBytes {
 				return nil, fmt.Errorf("extracted %s exceeds %d bytes limit", base, maxCDMBytes)
 			}
-			if len(data) < 1024*1024 {
+			if int64(len(data)) < minCDMBytes {
 				return nil, fmt.Errorf("extracted %s is unexpectedly small (%d bytes)", base, len(data))
 			}
 			return data, nil
@@ -467,7 +487,7 @@ func verifyCRX3FileSignature(crxPath string, expectedCRXID []byte) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	stat, err := f.Stat()
+	stat, err := fileStat(f)
 	if err != nil {
 		return err
 	}
@@ -548,7 +568,7 @@ func verifyCRX3FileSignature(crxPath string, expectedCRXID []byte) error {
 	_, _ = h.Write(lenLE[:])
 	_, _ = h.Write(signedHeaderData)
 	zipSize := fileSize - zipOffset
-	if _, err := io.CopyBuffer(h, io.NewSectionReader(f, zipOffset, zipSize), make([]byte, 32<<10)); err != nil {
+	if _, err := fileCopyBuffer(h, io.NewSectionReader(f, zipOffset, zipSize), make([]byte, 32<<10)); err != nil {
 		return err
 	}
 	digest := h.Sum(nil)
@@ -581,7 +601,7 @@ func extractLibraryFromCRXWithCheck(crxPath, destPath string, minBytes int64, ch
 	}
 	defer func() { _ = f.Close() }()
 
-	stat, err := f.Stat()
+	stat, err := fileStat(f)
 	if err != nil {
 		return err
 	}
@@ -632,7 +652,7 @@ func extractLibraryFromCRXWithCheck(crxPath, destPath string, minBytes int64, ch
 				return err
 			}
 
-			out, err := os.CreateTemp(filepath.Dir(destPath), targetName+".tmp-*")
+			out, err := osCreateTemp(filepath.Dir(destPath), targetName+".tmp-*")
 			if err != nil {
 				return err
 			}
@@ -645,13 +665,13 @@ func extractLibraryFromCRXWithCheck(crxPath, destPath string, minBytes int64, ch
 				}
 			}()
 
-			if err := out.Chmod(0700); err != nil {
+			if err := fileChmod(out, 0700); err != nil {
 				return err
 			}
 
 			// Bounded to 64 MiB to guard against decompression bombs
 			limited := io.LimitReader(rc, maxCDMBytes+1)
-			written, err := io.Copy(out, limited) //nolint:gosec
+			written, err := fileCopy(out, limited) //nolint:gosec
 			if err != nil {
 				return err
 			}
@@ -661,10 +681,10 @@ func extractLibraryFromCRXWithCheck(crxPath, destPath string, minBytes int64, ch
 			if minBytes > 0 && written < minBytes {
 				return fmt.Errorf("extracted %s is unexpectedly small (%d bytes)", targetName, written)
 			}
-			if err := out.Sync(); err != nil {
+			if err := fileSync(out); err != nil {
 				return err
 			}
-			if err := out.Close(); err != nil {
+			if err := fileClose(out); err != nil {
 				return err
 			}
 			if checkMagic && !verifyCDMBinaryMagic(tmpDest) {

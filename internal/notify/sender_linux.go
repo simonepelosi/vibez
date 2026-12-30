@@ -20,9 +20,18 @@ const (
 	defaultExpireTimeoutMs        = int32(4000)
 )
 
+type dbusSessionConn interface {
+	Object(dest string, path dbus.ObjectPath) dbus.BusObject
+	Close() error
+}
+
+var connectSessionBus = func() (dbusSessionConn, error) {
+	return dbus.ConnectSessionBus()
+}
+
 type linuxSender struct {
 	mu          sync.Mutex
-	conn        *dbus.Conn
+	conn        dbusSessionConn
 	replacesID  uint32
 	capsChecked bool
 	bodyMarkup  bool
@@ -39,11 +48,11 @@ func formatFreedesktopBody(body string, supportsMarkup bool) string {
 	return body
 }
 
-func (s *linuxSender) ensureConnLocked() (*dbus.Conn, error) {
+func (s *linuxSender) ensureConnLocked() (dbusSessionConn, error) {
 	if s.conn != nil {
 		return s.conn, nil
 	}
-	conn, err := dbus.ConnectSessionBus()
+	conn, err := connectSessionBus()
 	if err != nil {
 		return nil, err
 	}

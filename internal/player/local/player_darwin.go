@@ -379,12 +379,48 @@ func (r *audioRef) acquire() bool {
 	}
 }
 
+type (
+	darwinAudioState = C.vibez_audio_state
+	darwinHandle     = C.uintptr_t
+)
+
+var (
+	darwinPollInterval    = 500 * time.Millisecond
+	darwinOpen            = openDarwinAudio
+	darwinGetSampleRate   = getDarwinSampleRate
+	darwinGetPlaybackTime = getDarwinPlaybackTime
+	darwinStart           = startDarwinAudio
+	darwinDestroy         = destroyDarwinAudio
+)
+
+func openDarwinAudio(cleanPath string) *darwinAudioState {
+	cs := C.CString(cleanPath)
+	defer C.free(unsafe.Pointer(cs))
+	return C.vibez_open(cs)
+}
+
+func getDarwinSampleRate(s *darwinAudioState) float64 {
+	return float64(C.vibez_get_sample_rate(s))
+}
+
+func getDarwinPlaybackTime(s *darwinAudioState) float64 {
+	return float64(C.vibez_get_playback_time(s))
+}
+
+func startDarwinAudio(s *darwinAudioState) {
+	C.vibez_start(s)
+}
+
+func destroyDarwinAudio(s *darwinAudioState) {
+	C.vibez_destroy(s)
+}
+
 // release decrements the reference count and destroys the C object when it
 // reaches zero. The handle is deleted only after vibez_destroy has disposed of
 // the queue, so no callback can still be holding it.
 func (r *audioRef) release() {
 	if atomic.AddInt32(&r.refs, -1) == 0 {
-		C.vibez_destroy(r.s)
+		darwinDestroy(r.s)
 		r.handle.Delete()
 	}
 }
@@ -418,8 +454,8 @@ func New(_ func(string)) (*Player, error) {
 		pollWakeCh: make(chan struct{}, 1),
 		eosCh:      make(chan struct{}, 1),
 	}
+	p.audioWg.Add(2)
 	go p.pollState()
-	p.audioWg.Add(1)
 	go p.eosLoop()
 	return p, nil
 }
@@ -435,6 +471,7 @@ func (p *Player) signalPoll() {
 }
 
 func (p *Player) pollState() {
+	defer p.audioWg.Done()
 	var ticker *time.Ticker
 	var tickC <-chan time.Time
 	stopTicker := func() {
@@ -452,7 +489,7 @@ func (p *Player) pollState() {
 		p.mu.RUnlock()
 		if playing {
 			if ticker == nil {
-				ticker = time.NewTicker(500 * time.Millisecond)
+				ticker = time.NewTicker(darwinPollInterval)
 				tickC = ticker.C
 			}
 		} else {
@@ -483,7 +520,7 @@ func (p *Player) pollState() {
 				p.cmdMu.Unlock()
 				continue
 			}
-			secs := float64(C.vibez_get_playback_time(ref.s))
+			secs := darwinGetPlaybackTime(ref.s)
 			ref.release()
 			p.cmdMu.Unlock()
 			if secs < 0 || math.IsNaN(secs) || math.IsInf(secs, 0) || secs > float64(math.MaxInt64/int64(time.Second)) {
@@ -575,10 +612,7 @@ func (p *Player) playTrackLocked(t provider.Track) {
 		return
 	}
 
-	cs := C.CString(cleanPath)
-	defer C.free(unsafe.Pointer(cs))
-
-	raw := C.vibez_open(cs)
+	raw := darwinOpen(cleanPath)
 	if raw == nil {
 		p.mu.Lock()
 		p.state.Error = fmt.Sprintf("failed to open: %s", provider.Clean(cleanPath))
@@ -588,7 +622,7 @@ func (p *Player) playTrackLocked(t provider.Track) {
 		return
 	}
 
-	sampleRate := float64(C.vibez_get_sample_rate(raw))
+	sampleRate := darwinGetSampleRate(raw)
 	if math.IsNaN(sampleRate) || math.IsInf(sampleRate, 0) || sampleRate <= 0 || sampleRate > 768000 {
 		sampleRate = 44100.0
 	}
@@ -638,7 +672,7 @@ func (p *Player) playTrackLocked(t provider.Track) {
 		}
 		C.vibez_set_eq_gains(raw, &cg[0], C.int(len(cg)))
 	}
-	C.vibez_start(raw)
+	darwinStart(raw)
 	ref.release()
 	p.broadcast(s)
 }
@@ -768,6 +802,16 @@ func (p *Player) Seek(pos time.Duration) error {
 	return nil
 }
 
+func clampSeekFrame(f float64) int64 {
+	if math.IsNaN(f) || f < 0 {
+		return 0
+	}
+	if maxF := float64(math.MaxInt64 - 1); math.IsInf(f, 1) || f > maxF {
+		return math.MaxInt64
+	}
+	return int64(f)
+}
+
 func (p *Player) seekLocked(pos time.Duration) {
 	if pos < 0 {
 		pos = 0
@@ -778,13 +822,7 @@ func (p *Player) seekLocked(pos time.Duration) {
 	if math.IsNaN(sr) || math.IsInf(sr, 0) || sr <= 0 {
 		sr = 44100.0
 	}
-	f := pos.Seconds() * sr
-	if math.IsNaN(f) || f < 0 {
-		f = 0
-	} else if maxF := float64(math.MaxInt64 - 1); math.IsInf(f, 1) || f > maxF {
-		f = maxF
-	}
-	frames := C.SInt64(f)
+	frames := C.SInt64(clampSeekFrame(pos.Seconds() * sr))
 	p.state.Position = pos
 	s := p.state
 	p.mu.Unlock()
@@ -1012,7 +1050,7 @@ func (p *Player) GetState() (*player.State, error) {
 	ref := p.audio
 	p.mu.Unlock()
 	if ref != nil && ref.acquire() {
-		secs := float64(C.vibez_get_playback_time(ref.s))
+		secs := darwinGetPlaybackTime(ref.s)
 		ref.release()
 		if secs >= 0 && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs <= float64(math.MaxInt64/int64(time.Second)) {
 			p.mu.Lock()

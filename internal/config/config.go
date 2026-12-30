@@ -15,7 +15,25 @@ import (
 	"github.com/simone-vibes/vibez/internal/audioquality"
 )
 
-var saveMu sync.Mutex
+var (
+	saveMu sync.Mutex
+
+	runtimeGOOS      = runtime.GOOS
+	userConfigDir    = os.UserConfigDir
+	userHomeDir      = os.UserHomeDir
+	createTempConfig = func(dir, pattern string) (tempConfigFile, error) {
+		return os.CreateTemp(dir, pattern)
+	}
+	renameConfig = os.Rename
+)
+
+type tempConfigFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
 
 type Config struct {
 	// path remembers where this config was loaded from. It is deliberately not
@@ -563,14 +581,14 @@ func ConfigPath(override string) (string, error) {
 	if override != "" {
 		return override, nil
 	}
-	if runtime.GOOS == "windows" {
-		dir, err := os.UserConfigDir()
+	if runtimeGOOS == "windows" {
+		dir, err := userConfigDir()
 		if err != nil {
 			return "", fmt.Errorf("could not determine config directory: %w", err)
 		}
 		return filepath.Join(dir, "vibez", "config.json"), nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := userHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("could not determine home directory: %w", err)
 	}
@@ -674,7 +692,7 @@ func (c *Config) save(path string) error {
 	if err != nil {
 		return fmt.Errorf("marshalling config: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	tmp, err := createTempConfig(dir, ".config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("creating temp config: %w", err)
 	}
@@ -685,7 +703,7 @@ func (c *Config) save(path string) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if runtime.GOOS != "windows" {
+	if runtimeGOOS != "windows" {
 		if err := tmp.Chmod(0o600); err != nil {
 			_ = tmp.Close()
 			return fmt.Errorf("chmod temp config: %w", err)
@@ -702,7 +720,7 @@ func (c *Config) save(path string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing temp config: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameConfig(tmpPath, path); err != nil {
 		return fmt.Errorf("replacing config: %w", err)
 	}
 	c.tokenMu.Lock()

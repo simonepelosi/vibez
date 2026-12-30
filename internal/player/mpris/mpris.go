@@ -18,13 +18,27 @@ const (
 	mprisInterface        = "org.mpris.MediaPlayer2.Player"
 	dbusProperties        = "org.freedesktop.DBus.Properties"
 	mprisPlayerObjectPath = dbus.ObjectPath("/org/mpris/MediaPlayer2")
-	pollInterval          = 500 * time.Millisecond
-	signalPollInterval    = 2 * time.Second
 )
+
+var (
+	pollInterval       = 500 * time.Millisecond
+	signalPollInterval = 2 * time.Second
+	connectSessionBus  = func() (dbusConn, error) { return dbus.ConnectSessionBus() }
+)
+
+type dbusConn interface {
+	BusObject() dbus.BusObject
+	Object(dest string, path dbus.ObjectPath) dbus.BusObject
+	AddMatchSignal(options ...dbus.MatchOption) error
+	RemoveMatchSignal(options ...dbus.MatchOption) error
+	Signal(ch chan<- *dbus.Signal)
+	RemoveSignal(ch chan<- *dbus.Signal)
+	Close() error
+}
 
 // MPRISPlayer controls an MPRIS-compatible media player over D-Bus.
 type MPRISPlayer struct {
-	conn      *dbus.Conn
+	conn      dbusConn
 	name      string // e.g. org.mpris.MediaPlayer2.Cider
 	obj       dbus.BusObject
 	subs      []chan player.State
@@ -36,7 +50,7 @@ type MPRISPlayer struct {
 
 // New connects to the D-Bus session bus and finds an available MPRIS player.
 func New() (*MPRISPlayer, error) {
-	conn, err := dbus.ConnectSessionBus()
+	conn, err := connectSessionBus()
 	if err != nil {
 		return nil, fmt.Errorf("connecting to D-Bus session bus: %w", err)
 	}
@@ -59,7 +73,7 @@ func New() (*MPRISPlayer, error) {
 }
 
 // findPlayer returns the bus name of the best available MPRIS player.
-func findPlayer(conn *dbus.Conn) (string, error) {
+func findPlayer(conn dbusConn) (string, error) {
 	var names []string
 	if err := conn.BusObject().Call("org.freedesktop.DBus.ListNames", 0).Store(&names); err != nil {
 		return "", fmt.Errorf("listing D-Bus names: %w", err)

@@ -162,3 +162,143 @@ func TestDetectPlanner_AppleFMAndPrivacyAndAutoOrder(t *testing.T) {
 		t.Errorf("AvailableBackends = %v, did not expect apple-fm", unavail)
 	}
 }
+
+const fakeAppleFMModesSrc = `package main
+
+import (
+	"fmt"
+	"os"
+	"slices"
+)
+
+func main() {
+	mode := os.Getenv("VIBE_FAKE_FM_MODE")
+	if slices.Contains(os.Args[1:], "--check") {
+		switch mode {
+		case "check_silent_fail":
+			os.Exit(2)
+		case "check_unexpected":
+			fmt.Println("maybe")
+			return
+		default:
+			fmt.Println("available")
+			return
+		}
+	}
+	switch mode {
+	case "plan_fail_empty":
+		fmt.Fprintln(os.Stderr, "helper crashed")
+		os.Exit(2)
+	case "plan_bad_json_fail":
+		fmt.Println("not-json")
+		fmt.Fprintln(os.Stderr, "boom")
+		os.Exit(2)
+	case "plan_bad_json_ok":
+		fmt.Println("not-json")
+	case "plan_empty":
+		fmt.Println("{}")
+	default:
+		fmt.Println(` + "`" + `{"action":"play_now","explanation":"ok","mood":"chill","energy":0.4,"ordered":false,"seed_tracks":[],"search_queries":["ambient"]}` + "`" + `)
+	}
+}
+`
+
+func TestAppleFM_ProbeAndPlanErrorPaths(t *testing.T) {
+	fakeHelper := buildFakeBinary(t, "fake-apple-fm-modes", fakeAppleFMModesSrc)
+
+	// checkAppleFMHelper edge cases.
+	if err := checkAppleFMHelper(context.Background(), ""); err == nil {
+		t.Fatal("expected error for empty helper path")
+	}
+
+	t.Setenv("VIBE_FAKE_FM_MODE", "check_silent_fail")
+	if err := checkAppleFMHelper(context.Background(), fakeHelper); err == nil || !strings.Contains(err.Error(), "apple-fm check failed") {
+		t.Fatalf("checkAppleFMHelper(silent fail) = %v, want check failed", err)
+	}
+
+	t.Setenv("VIBE_FAKE_FM_MODE", "check_unexpected")
+	if err := checkAppleFMHelper(context.Background(), fakeHelper); err == nil || !strings.Contains(err.Error(), "unexpected check response") {
+		t.Fatalf("checkAppleFMHelper(unexpected) = %v, want unexpected check response", err)
+	}
+	t.Setenv("VIBE_FAKE_FM_MODE", "")
+
+	// ProbeAppleFM: resolve fails, check fails, and both succeed.
+	origResolve := resolveAppleFMHelperFn
+	t.Cleanup(func() { resolveAppleFMHelperFn = origResolve })
+
+	resolveAppleFMHelperFn = func(context.Context, bool) (string, error) {
+		return "", errors.New("no framework")
+	}
+	if _, err := ProbeAppleFM(context.Background(), false); err == nil {
+		t.Fatal("expected ProbeAppleFM error when resolve fails")
+	}
+
+	resolveAppleFMHelperFn = func(context.Context, bool) (string, error) {
+		return fakeHelper, nil
+	}
+	t.Setenv("VIBE_FAKE_FM_MODE", "check_unexpected")
+	if _, err := ProbeAppleFM(context.Background(), false); err == nil {
+		t.Fatal("expected ProbeAppleFM error when check fails")
+	}
+	t.Setenv("VIBE_FAKE_FM_MODE", "")
+	gotPath, err := ProbeAppleFM(context.Background(), true)
+	if err != nil || gotPath != fakeHelper {
+		t.Fatalf("ProbeAppleFM() = (%q, %v), want (%q, nil)", gotPath, err, fakeHelper)
+	}
+
+	// Plan with empty HelperPath: resolve error, then resolve success.
+	resolveAppleFMHelperFn = func(context.Context, bool) (string, error) {
+		return "", errors.New("resolve failed")
+	}
+	if _, err := (&AppleFMPlanner{}).Plan(context.Background(), PlanRequest{Prompt: "chill"}); err == nil {
+		t.Fatal("expected Plan error when resolveAppleFMHelperFn fails")
+	}
+
+	resolveAppleFMHelperFn = func(context.Context, bool) (string, error) {
+		return fakeHelper, nil
+	}
+	plan, err := (&AppleFMPlanner{}).Plan(context.Background(), PlanRequest{Prompt: "chill", PlayerIdle: true})
+	if err != nil || len(plan.SearchQueries) != 1 {
+		t.Fatalf("Plan(lazy resolve) = (%+v, %v), want 1 query", plan, err)
+	}
+
+	// osMkdirTemp failure.
+	origMkdirTemp := osMkdirTemp
+	t.Cleanup(func() { osMkdirTemp = origMkdirTemp })
+	osMkdirTemp = func(string, string) (string, error) {
+		return "", errors.New("mkdir temp failed")
+	}
+	if _, err := (&AppleFMPlanner{HelperPath: fakeHelper}).Plan(context.Background(), PlanRequest{Prompt: "chill"}); err == nil {
+		t.Fatal("expected Plan error when osMkdirTemp fails")
+	}
+	osMkdirTemp = origMkdirTemp
+
+	// jsonMarshal failure.
+	origMarshal := jsonMarshal
+	t.Cleanup(func() { jsonMarshal = origMarshal })
+	jsonMarshal = func(any) ([]byte, error) {
+		return nil, errors.New("marshal failed")
+	}
+	if _, err := (&AppleFMPlanner{HelperPath: fakeHelper}).Plan(context.Background(), PlanRequest{Prompt: "chill"}); err == nil {
+		t.Fatal("expected Plan error when jsonMarshal fails")
+	}
+	jsonMarshal = origMarshal
+
+	// Helper exit/output error modes.
+	p := &AppleFMPlanner{HelperPath: fakeHelper, Timeout: 5 * time.Second}
+	for _, tc := range []struct {
+		mode    string
+		wantSub string
+	}{
+		{"plan_fail_empty", "apple-fm failed"},
+		{"plan_bad_json_fail", "apple-fm error"},
+		{"plan_bad_json_ok", "apple-fm decode plan"},
+		{"plan_empty", "empty plan"},
+	} {
+		t.Setenv("VIBE_FAKE_FM_MODE", tc.mode)
+		_, err := p.Plan(context.Background(), PlanRequest{Prompt: "chill"})
+		if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("Plan(mode=%s) err = %v, want substring %q", tc.mode, err, tc.wantSub)
+		}
+	}
+}

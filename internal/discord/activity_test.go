@@ -100,4 +100,25 @@ func TestSanitizeStr(t *testing.T) {
 	if got := sanitizeStr(""); got != "" {
 		t.Errorf("sanitizeStr('') = %q, want empty", got)
 	}
+
+	if got := sanitizeStr("A\x00\x1b\x7f\u0085B"); got != "AB" {
+		t.Errorf("sanitizeStr(ctrl) = %q, want 'AB'", got)
+	}
+}
+
+func TestBuildActivity_EmptyTitleFallback(t *testing.T) {
+	act := BuildActivity(player.State{
+		Track: &provider.Track{
+			ID:     "empty-title",
+			Title:  "\x00\x1b",
+			Artist: "Artist",
+		},
+		Playing: false,
+	})
+	if act == nil {
+		t.Fatal("expected non-nil activity")
+	}
+	if act.Details != "Unknown Track" {
+		t.Errorf("Details = %q, want 'Unknown Track'", act.Details)
+	}
 }

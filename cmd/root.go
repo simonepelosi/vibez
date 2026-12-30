@@ -43,10 +43,30 @@ var rootCmd = &cobra.Command{
 	RunE:  runTUI,
 }
 
+type teaProgram interface {
+	Run() (tea.Model, error)
+	Send(msg tea.Msg)
+	Quit()
+}
+
+var (
+	osExit         = os.Exit
+	executeRoot    = func() error { return rootCmd.Execute() }
+	configPathFn   = config.ConfigPath
+	configLoadFn   = config.Load
+	newLocalPlayer = localPlayer.New
+	getLocalTracks = func(ctx context.Context, p provider.Provider) ([]provider.Track, error) {
+		return p.GetLibraryTracks(ctx)
+	}
+	newTeaProgram                = func(m tea.Model, opts ...tea.ProgramOption) teaProgram { return tea.NewProgram(m, opts...) }
+	authResolveDeveloperTokenAsy = auth.ResolveDeveloperTokenAsync
+	runBrowserlessFlowFn         = runBrowserlessFlow
+)
+
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	if err := executeRoot(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		osExit(1)
 	}
 }
 
@@ -67,11 +87,11 @@ func init() {
 func runTUI(_ *cobra.Command, _ []string) error {
 	defer vibe.CloseDefaultACPPool()
 
-	cfgPath, err := config.ConfigPath(cfgFile)
+	cfgPath, err := configPathFn(cfgFile)
 	if err != nil {
 		return fmt.Errorf("resolving config path: %w", err)
 	}
-	cfg, err := config.Load(cfgFile)
+	cfg, err := configLoadFn(cfgFile)
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
@@ -92,7 +112,7 @@ func runTUI(_ *cobra.Command, _ []string) error {
 
 	if !local && musicDir != "" {
 		cfg.MusicDir = musicDir
-		if saveErr := cfg.Save(cfgFile); saveErr != nil && debug {
+		if saveErr := saveConfigFn(cfg, cfgFile); saveErr != nil && debug {
 			fmt.Fprintf(os.Stderr, "debug: saving music dir: %v\n", saveErr)
 		}
 	}
@@ -104,7 +124,7 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		// if --music-dir was passed, it will save to config.
 		if musicDir != "" {
 			cfg.MusicDir = musicDir
-			if saveErr := cfg.Save(cfgFile); saveErr != nil && debug {
+			if saveErr := saveConfigFn(cfg, cfgFile); saveErr != nil && debug {
 				fmt.Fprintf(os.Stderr, "debug: saving music dir: %v\n", saveErr)
 			}
 		}
@@ -113,13 +133,13 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		// before launching the TUI.
 		if cfg.MusicDir == "" {
 			fmt.Print("Enter path to your music directory: ")
-			dir, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			dir, _ := bufio.NewReader(cmdStdin).ReadString('\n')
 			dir = strings.TrimSpace(dir)
 			if dir == "" {
 				return fmt.Errorf("no music directory provided")
 			}
 			cfg.MusicDir = dir
-			if saveErr := cfg.Save(cfgFile); saveErr != nil && debug {
+			if saveErr := saveConfigFn(cfg, cfgFile); saveErr != nil && debug {
 				fmt.Fprintf(os.Stderr, "debug: saving music dir: %v\n", saveErr)
 			}
 			fmt.Println("Music directory saved. You can change it anytime in Settings.")
@@ -131,14 +151,14 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		if err != nil {
 			return fmt.Errorf("local provider: %w", err)
 		}
-		plyr, err := localPlayer.New(func(msg string) {
+		plyr, err := newLocalPlayer(func(msg string) {
 			fmt.Fprintln(os.Stderr, msg)
 		})
 		if err != nil {
 			return err
 		}
 		defer func() { _ = plyr.Close() }()
-		tracks, err := prov.GetLibraryTracks(context.Background())
+		tracks, err := getLocalTracks(context.Background(), prov)
 		if err != nil {
 			return fmt.Errorf("loading local tracks: %w", err)
 		}
@@ -147,18 +167,18 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		opts.InitialTracks = tracks
 		opts.Backend = "Local mode · playing from " + cfg.MusicDir
 		opts.ScanNotice = prov.ScanNotice()
-		var progRef atomic.Pointer[tea.Program]
+		var progRef atomic.Pointer[teaProgram]
 		stopIPC, ipcLog := startControlIPC(cfg, prov, plyr, func(tracks []provider.Track) {
 			if pr := progRef.Load(); pr != nil {
-				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+				(*pr).Send(tui.QueueSyncMsg{Tracks: tracks})
 			}
 		})
 		defer stopIPC()
 		if ipcLog != "" {
 			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
 		}
-		prog := tea.NewProgram(tui.New(cfg, prov, plyr, opts))
-		progRef.Store(prog)
+		prog := newTeaProgram(tui.New(cfg, prov, plyr, opts))
+		progRef.Store(&prog)
 		debugLog := func(msg string) { prog.Send(tui.DebugLogMsg(msg)) }
 		stopRPC := startDiscordRPC(cfg, plyr, debugLog)
 		defer stopRPC()
@@ -175,25 +195,25 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		dp := demoProvider.Provider{}
 		opts.IconPath = iconPath
 		opts.Backend = "Demo mode · built-in fake tracks, no credentials required"
-		var progRef atomic.Pointer[tea.Program]
+		var progRef atomic.Pointer[teaProgram]
 		stopIPC, ipcLog := startControlIPC(cfg, dp, p, func(tracks []provider.Track) {
 			if pr := progRef.Load(); pr != nil {
-				pr.Send(tui.QueueSyncMsg{Tracks: tracks})
+				(*pr).Send(tui.QueueSyncMsg{Tracks: tracks})
 			}
 		})
 		defer stopIPC()
 		if ipcLog != "" {
 			opts.InitialLogs = append(opts.InitialLogs, ipcLog)
 		}
-		prog := tea.NewProgram(tui.New(cfg, dp, p, opts))
-		progRef.Store(prog)
+		prog := newTeaProgram(tui.New(cfg, dp, p, opts))
+		progRef.Store(&prog)
 		stopNotify := startDesktopNotifications(cfg, p, iconPath, func(msg string) { prog.Send(tui.DebugLogMsg(msg)) })
 		defer stopNotify()
 		_, err = prog.Run()
 		return err
 	}
 
-	_, tokenErr := auth.ResolveDeveloperTokenAsync(cfg)
+	_, tokenErr := authResolveDeveloperTokenAsy(cfg)
 	lastfm.ApplyEmbedded(cfg)
 
 	brokerLogs := auth.BrokerLogs()
@@ -222,7 +242,7 @@ func runTUI(_ *cobra.Command, _ []string) error {
 
 	onUserToken := func(token string) {
 		cfg.SetUserToken(token)
-		if saveErr := cfg.Save(""); saveErr != nil && debug {
+		if saveErr := saveConfigFn(cfg, ""); saveErr != nil && debug {
 			fmt.Fprintf(os.Stderr, "debug: saving user token: %v\n", saveErr)
 		}
 	}
@@ -235,12 +255,12 @@ func runTUI(_ *cobra.Command, _ []string) error {
 		defer sfMu.Unlock()
 		if sf != cfg.Storefront() {
 			cfg.SetStorefront(sf)
-			if saveErr := cfg.Save(""); saveErr != nil && debug {
+			if saveErr := saveConfigFn(cfg, ""); saveErr != nil && debug {
 				fmt.Fprintf(os.Stderr, "debug: saving storefront: %v\n", saveErr)
 			}
 		}
 	}
 
-	return runBrowserlessFlow(cfg, opts, onUserToken, onStorefront, audioBitrateKbps)
+	return runBrowserlessFlowFn(cfg, opts, onUserToken, onStorefront, audioBitrateKbps)
 
 }

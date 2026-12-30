@@ -340,12 +340,17 @@ func (r *Reporter) run() {
 	}
 }
 
+var (
+	jsonMarshal = json.Marshal
+	randRead    = rand.Read
+)
+
 func (r *Reporter) send(e event) error {
 	dev, user, storefront := r.creds()
 	if dev == "" || user == "" {
 		return errors.New("not signed in")
 	}
-	body, err := json.Marshal(map[string]any{
+	body, err := jsonMarshal(map[string]any{
 		"client_id":  clientID,
 		"event_type": eventType,
 		"data":       []map[string]any{buildData(e, dev, user, storefront, time.Now())},
@@ -523,7 +528,7 @@ func shuffleMode(on bool) int {
 
 func newPersistentID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if _, err := randRead(b[:]); err != nil {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	b[6] = b[6]&0x0f | 0x40

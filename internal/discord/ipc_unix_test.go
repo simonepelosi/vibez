@@ -103,3 +103,39 @@ func TestDialIPCPath_RejectsNonSocketAndSymlink(t *testing.T) {
 		t.Fatal("dialIPCPath followed symlink, expected error")
 	}
 }
+
+func TestDialIPCPath_Errors(t *testing.T) {
+	// Missing path hits os.Lstat error.
+	missing := filepath.Join(t.TempDir(), "does-not-exist.sock")
+	if conn, err := dialIPCPath(missing); err == nil {
+		_ = conn.Close()
+		t.Fatal("dialIPCPath succeeded on missing path, expected error")
+	}
+
+	// Socket owned by another user hits UID check.
+	l, sockPath := listenTestIPC(t)
+	origUID := currentUID
+	t.Cleanup(func() { currentUID = origUID })
+	currentUID = func() int { return os.Getuid() + 1 }
+	if conn, err := dialIPCPath(sockPath); err == nil {
+		_ = conn.Close()
+		t.Fatal("dialIPCPath succeeded with mismatched socket owner UID, expected error")
+	}
+	currentUID = origUID
+	_ = l.Close()
+
+	// Stale socket (listener closed without unlinking) hits DialContext error.
+	stalePath := shortTempSocketPath(t)
+	ul, err := net.ListenUnix("unix", &net.UnixAddr{Name: stalePath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	ul.SetUnlinkOnClose(false)
+	if err := ul.Close(); err != nil {
+		t.Fatalf("Close stale listener: %v", err)
+	}
+	if conn, err := dialIPCPath(stalePath); err == nil {
+		_ = conn.Close()
+		t.Fatal("dialIPCPath succeeded on stale closed socket, expected error")
+	}
+}

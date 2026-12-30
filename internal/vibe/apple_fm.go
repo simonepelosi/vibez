@@ -18,7 +18,10 @@ const (
 	appleFMCompileTimeout = 20 * time.Second
 )
 
-var errAppleFMUnsupported = errors.New("apple-fm requires macOS 26+ on Apple Silicon")
+var (
+	errAppleFMUnsupported  = errors.New("apple-fm requires macOS 26+ on Apple Silicon")
+	resolveAppleFMHelperFn = resolveAppleFMHelper
+)
 
 // NormalizeAppleFMBackend reports whether name refers to the on-device macOS
 // FoundationModels planner backend.
@@ -57,7 +60,7 @@ type appleFMInput struct {
 // false (used during fast "auto" probes), an uncompiled helper triggers a
 // non-blocking background build instead of blocking startup detection.
 func ProbeAppleFM(ctx context.Context, allowCompile bool) (string, error) {
-	helperPath, err := resolveAppleFMHelper(ctx, allowCompile)
+	helperPath, err := resolveAppleFMHelperFn(ctx, allowCompile)
 	if err != nil {
 		return "", err
 	}
@@ -106,14 +109,14 @@ func checkAppleFMHelper(ctx context.Context, helperPath string) error {
 func (p *AppleFMPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, error) {
 	helperPath := strings.TrimSpace(p.HelperPath)
 	if helperPath == "" {
-		resolved, err := resolveAppleFMHelper(ctx, true)
+		resolved, err := resolveAppleFMHelperFn(ctx, true)
 		if err != nil {
 			return nil, err
 		}
 		helperPath = resolved
 	}
 
-	tmpDir, err := os.MkdirTemp("", "vibez-apple-fm-*")
+	tmpDir, err := osMkdirTemp("", "vibez-apple-fm-*")
 	if err != nil {
 		return nil, fmt.Errorf("create hermetic temp dir: %w", err)
 	}
@@ -125,7 +128,7 @@ func (p *AppleFMPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, 
 	defer cancel()
 
 	userMsg := buildUserMessage(req)
-	payload, err := json.Marshal(appleFMInput{
+	payload, err := jsonMarshal(appleFMInput{
 		System: systemPrompt,
 		User:   userMsg,
 	})

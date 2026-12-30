@@ -46,7 +46,7 @@ type propSpec struct {
 // property, which also collapses the 6 to 8 signals a single track change used
 // to produce into one.
 type properties struct {
-	conn *dbus.Conn
+	conn mprisServerConn
 	path dbus.ObjectPath
 
 	setMu sync.Mutex // serializes client Set + onSet + emitChanged ordering
@@ -56,7 +56,7 @@ type properties struct {
 
 // newProperties exports org.freedesktop.DBus.Properties for path and returns
 // the store backing it.
-func newProperties(conn *dbus.Conn, path dbus.ObjectPath, spec map[string]map[string]*propSpec) (*properties, error) {
+func newProperties(conn mprisServerConn, path dbus.ObjectPath, spec map[string]map[string]*propSpec) (*properties, error) {
 	p := &properties{conn: conn, path: path, m: spec}
 	if err := conn.ExportMethodTable(map[string]any{
 		"Get":    p.Get,

@@ -3,12 +3,16 @@ package lyrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simone-vibes/vibez/internal/version"
 )
 
 // Lyrics come from a community database and are printed in the terminal, so a
@@ -475,5 +479,382 @@ func TestPickBestSummary_PrefersWordSyncWithinDurationTier(t *testing.T) {
 	}, 205*time.Second)
 	if best == nil || best.ID != 10 {
 		t.Fatalf("pickBestSummary(closer duration) = %+v, want ID 10", best)
+	}
+}
+
+func TestUserAgent_EmptyVersionFallback(t *testing.T) {
+	orig := version.Version
+	t.Cleanup(func() { version.Version = orig })
+
+	version.Version = " v "
+	if got := userAgent(); !strings.HasPrefix(got, "vibez vdev ") {
+		t.Errorf("userAgent() = %q, want prefix 'vibez vdev '", got)
+	}
+}
+
+func TestSleepWithContext_AndWaitRetry(t *testing.T) {
+	// Zero/negative duration checks ctx.Err().
+	if err := sleepWithContext(context.Background(), 0); err != nil {
+		t.Errorf("sleepWithContext(0) = %v, want nil", err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleepWithContext(cancelled, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("sleepWithContext(cancelled, 0) = %v, want Canceled", err)
+	}
+
+	// Normal short timer completion via waitRetry with nil c.sleep.
+	c := NewClient()
+	if err := c.waitRetry(context.Background(), time.Millisecond); err != nil {
+		t.Errorf("waitRetry(1ms) = %v, want nil", err)
+	}
+
+	// Context cancellation during active timer.
+	ctx, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancel2()
+	}()
+	if err := sleepWithContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Errorf("sleepWithContext(cancel) = %v, want Canceled", err)
+	}
+}
+
+func TestRetryAfterDelay_AndAddRetryJitter(t *testing.T) {
+	if d, ok := retryAfterDelay(""); !ok || d != defaultRetryAfterDelay {
+		t.Errorf("retryAfterDelay('') = (%v, %v), want (%v, true)", d, ok, defaultRetryAfterDelay)
+	}
+	if d, ok := retryAfterDelay("0"); !ok || d != defaultRetryAfterDelay {
+		t.Errorf("retryAfterDelay('0') = (%v, %v), want (%v, true)", d, ok, defaultRetryAfterDelay)
+	}
+	if d, ok := retryAfterDelay("-3"); !ok || d != defaultRetryAfterDelay {
+		t.Errorf("retryAfterDelay('-3') = (%v, %v), want (%v, true)", d, ok, defaultRetryAfterDelay)
+	}
+	past := time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+	if d, ok := retryAfterDelay(past); !ok || d != defaultRetryAfterDelay {
+		t.Errorf("retryAfterDelay(past) = (%v, %v), want (%v, true)", d, ok, defaultRetryAfterDelay)
+	}
+	soon := time.Now().Add(3 * time.Second).UTC().Format(http.TimeFormat)
+	if d, ok := retryAfterDelay(soon); !ok || d <= 0 || d > maxRetryAfterDelay {
+		t.Errorf("retryAfterDelay(soon) = (%v, %v), want (0..5s, true)", d, ok)
+	}
+	far := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	if d, ok := retryAfterDelay(far); ok || d != 0 {
+		t.Errorf("retryAfterDelay(far) = (%v, %v), want (0, false)", d, ok)
+	}
+	if d, ok := retryAfterDelay("not-a-date"); !ok || d != defaultRetryAfterDelay {
+		t.Errorf("retryAfterDelay(garbage) = (%v, %v), want (%v, true)", d, ok, defaultRetryAfterDelay)
+	}
+
+	// addRetryJitter edge cases.
+	if got := addRetryJitter(0); got != 0 {
+		t.Errorf("addRetryJitter(0) = %v, want 0", got)
+	}
+	origRand := randRead
+	t.Cleanup(func() { randRead = origRand })
+	randRead = func([]byte) (int, error) { return 0, errors.New("entropy fail") }
+	if got := addRetryJitter(time.Second); got != time.Second {
+		t.Errorf("addRetryJitter(rand err) = %v, want 1s", got)
+	}
+}
+
+func TestDoRequest_EdgeCases(t *testing.T) {
+	c := NewClient()
+
+	// Malformed URL hits http.NewRequestWithContext error.
+	resp, err := c.doRequest(context.Background(), "://bad-url")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("doRequest(bad-url) expected error, got nil")
+	}
+
+	// Exhausting maxRateLimitRetries returns status error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	resp, err = c.doRequest(context.Background(), srv.URL+"/api/get")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error after exhausting 429 retries")
+	}
+
+	// Context deadline shorter than Retry-After delay returns immediately.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	resp, err = c.doRequest(shortCtx, srv.URL+"/api/get")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error when deadline <= retry delay")
+	}
+
+	// waitRetry returning error aborts retry loop.
+	c.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	resp, err = c.doRequest(context.Background(), srv.URL+"/api/get")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("doRequest(sleep err) = %v, want context.Canceled", err)
+	}
+}
+
+func TestCache_ExpiryUpdateEvictionAndHelpers(t *testing.T) {
+	// Zero-value Client initializes cache map lazily in cachePut.
+	var c Client
+	now := time.Now()
+	r1 := &Result{Plain: "one"}
+	r2 := &Result{Plain: "two"}
+
+	c.cachePut("k1", r1, false, now)
+	c.cachePut("k2", nil, true, now)
+
+	// Touching a non-last key moves it to the MRU end.
+	got, err, ok := c.cacheGet("k1", now)
+	if !ok || err != nil || got != r1 {
+		t.Fatalf("cacheGet(k1) = (%v, %v, %v)", got, err, ok)
+	}
+	// Updating an existing key replaces it and touches LRU order.
+	c.cachePut("k2", r2, false, now)
+	got, err, ok = c.cacheGet("k2", now)
+	if !ok || err != nil || got != r2 {
+		t.Fatalf("cacheGet(k2 updated) = (%v, %v, %v)", got, err, ok)
+	}
+
+	// Expired negative cache entry is evicted and removed from cacheOrder.
+	c.cachePut("neg", nil, true, now)
+	if _, _, ok := c.cacheGet("neg", now.Add(lyricsNegCacheTTL)); ok {
+		t.Fatal("expected expired negative cache entry to miss")
+	}
+
+	// Defensive touchCacheKeyLocked when key is absent from cacheOrder.
+	c.mu.Lock()
+	c.touchCacheKeyLocked("orphan")
+	c.removeCacheKeyLocked("not-present")
+	c.mu.Unlock()
+
+	// Exceeding maxLyricsCacheEntries evicts oldest entries.
+	for i := range maxLyricsCacheEntries + 5 {
+		c.cachePut(fmt.Sprintf("evict-%d", i), r1, false, now)
+	}
+	if len(c.cacheOrder) != maxLyricsCacheEntries {
+		t.Errorf("len(cacheOrder) = %d, want %d", len(c.cacheOrder), maxLyricsCacheEntries)
+	}
+}
+
+func TestRedirectPolicyAndBaseURLValidation(t *testing.T) {
+	reqSame := httptest.NewRequest(http.MethodGet, "https://lrclib.net/api/v2/search", nil)
+	origReq := httptest.NewRequest(http.MethodGet, "https://lrclib.net/api/get", nil)
+
+	if err := sameOriginRedirectPolicy(reqSame, nil); err != nil {
+		t.Errorf("sameOriginRedirectPolicy(empty via) = %v, want nil", err)
+	}
+	if err := sameOriginRedirectPolicy(reqSame, []*http.Request{origReq}); err != nil {
+		t.Errorf("sameOriginRedirectPolicy(same origin) = %v, want nil", err)
+	}
+	if err := sameOriginRedirectPolicy(reqSame, make([]*http.Request, 5)); err == nil {
+		t.Error("sameOriginRedirectPolicy(5 redirects) expected error, got nil")
+	}
+
+	if !isLoopbackHost("localhost") {
+		t.Error("isLoopbackHost('localhost') = false, want true")
+	}
+
+	c := &Client{}
+	if got := c.base(); got != defaultBaseURL {
+		t.Errorf("empty base() = %q, want %q", got, defaultBaseURL)
+	}
+
+	for _, bad := range []string{"://bad", "https://user:pass@lrclib.net", "https:///nohost"} {
+		c.baseURL = bad
+		if _, err := c.validatedBaseURL(); err == nil {
+			t.Errorf("validatedBaseURL(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestFetchEndpoints_ErrorAndFallbackBranches(t *testing.T) {
+	ctx := context.Background()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	// Invalid baseURL in fetchByID, fetchSearchV2, fetchSearchV1.
+	badClient := NewClient()
+	badClient.baseURL = "http://example.com"
+	if _, err := badClient.fetchByID(ctx, 1); err == nil {
+		t.Error("fetchByID(bad base) expected error")
+	}
+	if _, err := badClient.fetchSearchV2(ctx, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV2(bad base) expected error")
+	}
+	if _, err := badClient.fetchSearchV1(ctx, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV1(bad base) expected error")
+	}
+
+	// buildSearchQuery with artist-only (empty title).
+	q := buildSearchQuery("Daft Punk", "")
+	if got := q.Get("q"); got != "Daft Punk" {
+		t.Errorf("buildSearchQuery(artist only) q = %q, want 'Daft Punk'", got)
+	}
+
+	// fetchSearch returns ErrNotFound when cleaned artist and title are both empty.
+	if _, err := badClient.fetchSearch(ctx, "(feat. X)", "[Radio Edit]", 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchSearch(empty cleaned) = %v, want ErrNotFound", err)
+	}
+
+	// Mock server covering JSON decode errors, 404/500 in fetchByID, empty/unmatched v2/v1 search.
+	var mode atomic.Value
+	mode.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch mode.Load().(string) {
+		case "bad-json":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{bad json`))
+		case "id-404":
+			w.WriteHeader(http.StatusNotFound)
+		case "id-500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "v2-unmatched":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"id":0,"hasPlainLyrics":true},{"id":5,"duration":200}]`))
+		case "v1-500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "v1-empty":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		case "v1-unmatched":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"trackName":"X","duration":200}]`))
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.baseURL = srv.URL
+
+	// Cancelled context triggers doRequest error in fetchByID, fetchSearchV2, fetchSearchV1.
+	if _, err := c.fetchByID(cancelled, 1); err == nil {
+		t.Error("fetchByID(cancelled) expected error")
+	}
+	if _, err := c.fetchSearchV2(cancelled, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV2(cancelled) expected error")
+	}
+	if _, err := c.fetchSearchV1(cancelled, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV1(cancelled) expected error")
+	}
+
+	mode.Store("bad-json")
+	if _, err := c.fetchExact(ctx, "a", "b", "", 0); err == nil {
+		t.Error("fetchExact(bad-json) expected decode error")
+	}
+	if _, err := c.fetchByID(ctx, 1); err == nil {
+		t.Error("fetchByID(bad-json) expected decode error")
+	}
+	if _, err := c.fetchSearchV2(ctx, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV2(bad-json) expected decode error")
+	}
+	if _, err := c.fetchSearchV1(ctx, "a", "b", 0); err == nil {
+		t.Error("fetchSearchV1(bad-json) expected decode error")
+	}
+
+	mode.Store("id-404")
+	if _, err := c.fetchByID(ctx, 42); !errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchByID(404) = %v, want ErrNotFound", err)
+	}
+	mode.Store("id-500")
+	if _, err := c.fetchByID(ctx, 42); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchByID(500) = %v, want status error", err)
+	}
+
+	mode.Store("v2-unmatched")
+	if _, err := c.fetchSearchV2(ctx, "a", "b", 200*time.Second); !errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchSearchV2(unmatched) = %v, want ErrNotFound", err)
+	}
+
+	mode.Store("v1-500")
+	if _, err := c.fetchSearchV1(ctx, "a", "b", 200*time.Second); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchSearchV1(500) = %v, want status error", err)
+	}
+	mode.Store("v1-empty")
+	if _, err := c.fetchSearchV1(ctx, "a", "b", 200*time.Second); !errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchSearchV1(empty) = %v, want ErrNotFound", err)
+	}
+	mode.Store("v1-unmatched")
+	if _, err := c.fetchSearchV1(ctx, "a", "b", 200*time.Second); !errors.Is(err, ErrNotFound) {
+		t.Errorf("fetchSearchV1(unmatched) = %v, want ErrNotFound", err)
+	}
+
+	// Verify baseURL with path prefix is preserved cleanly.
+	u, err := url.Parse(srv.URL + "/prefix/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.baseURL = u.String()
+	parsed, err := c.validatedBaseURL()
+	if err != nil || parsed.Path != "/prefix" {
+		t.Errorf("validatedBaseURL(prefix) = (%v, %v), want path /prefix", parsed, err)
+	}
+}
+
+func TestScoringParsingAndBuildResultEdgeCases(t *testing.T) {
+	// scoreCandidate branches: no lyrics, negative diff (cand < target), 5..15s diff, >15s reject, unknown duration.
+	if _, ok := scoreCandidate(200, 200, false, false, false, false); ok {
+		t.Error("scoreCandidate(no lyrics) expected reject")
+	}
+	if s, ok := scoreCandidate(200, 190, false, false, true, false); !ok || s != 15 {
+		t.Errorf("scoreCandidate(diff=10, plain) = (%d, %v), want (15, true)", s, ok)
+	}
+	if _, ok := scoreCandidate(200, 230, true, false, false, false); ok {
+		t.Error("scoreCandidate(diff=30) expected reject")
+	}
+	if s, ok := scoreCandidate(0, 200, false, false, false, true); !ok || s != 15 {
+		t.Errorf("scoreCandidate(unknown target, instrumental) = (%d, %v), want (15, true)", s, ok)
+	}
+
+	// buildResult: instrumental and empty (ErrNotFound).
+	inst, err := buildResult(lrclibTrack{Instrumental: true})
+	if err != nil || len(inst.Lines) != 1 || !strings.Contains(inst.Lines[0].Text, "Instrumental") {
+		t.Errorf("buildResult(instrumental) = (%+v, %v)", inst, err)
+	}
+	if _, err := buildResult(lrclibTrack{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("buildResult(empty) = %v, want ErrNotFound", err)
+	}
+
+	// cleanSearchTerm with unclosed '(' or '['.
+	if got := cleanSearchTerm("Song (unclosed"); got != "Song (unclosed" {
+		t.Errorf("cleanSearchTerm(unclosed) = %q", got)
+	}
+
+	// parseLRC: blank line, line without '[', line with '[' but no ']', invalid timestamp.
+	lines, err := parseLRC("\nplain line\n[unclosed\n[bad] ignored\n[00:01.00] ok")
+	if err != nil || len(lines) != 1 || lines[0].Text != "ok" {
+		t.Errorf("parseLRC(edge cases) = (%+v, %v)", lines, err)
+	}
+
+	// parseInlineWords: whitespace-only span, unclosed '<', non-timestamp '<tag>' only.
+	text, words := parseInlineWords("<00:01.00>   <00:01.50>hi <unclosed", time.Second)
+	if text != "hi <unclosed" || len(words) != 2 {
+		t.Errorf("parseInlineWords(unclosed) = (%q, %+v)", text, words)
+	}
+	text2, words2 := parseInlineWords("<not-ts> literal", time.Second)
+	if text2 != "<not-ts> literal" || words2 != nil {
+		t.Errorf("parseInlineWords(no valid ts) = (%q, %+v)", text2, words2)
+	}
+
+	// parseLRCTimestamp: missing ':', >3 fractional digits.
+	if _, err := parseLRCTimestamp("12345"); err == nil {
+		t.Error("parseLRCTimestamp('12345') expected error")
+	}
+	if d, err := parseLRCTimestamp("01:02.3456"); err != nil || d != time.Minute+2*time.Second+345*time.Millisecond {
+		t.Errorf("parseLRCTimestamp('01:02.3456') = (%v, %v)", d, err)
 	}
 }

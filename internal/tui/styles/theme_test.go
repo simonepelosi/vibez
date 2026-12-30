@@ -2,6 +2,7 @@ package styles_test
 
 import (
 	"encoding/json"
+	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,5 +279,126 @@ func TestApply_NavTabsHaveDistinctColorsForAllBuiltinThemes(t *testing.T) {
 		if keyFg == "" || keyFg == accentFg || keyFg == mutedFg {
 			t.Errorf("theme %s: KeyName foreground %q should be distinct from ColorAccent %q and ColorMuted %q", name, keyFg, accentFg, mutedFg)
 		}
+	}
+}
+
+func TestThemeGen_IncrementsOnMutations(t *testing.T) {
+	t.Cleanup(func() { styles.Apply(styles.DefaultTheme()) })
+
+	g0 := styles.ThemeGen()
+	if g0 == 0 {
+		t.Fatal("ThemeGen() == 0 after init, want > 0")
+	}
+	styles.Apply(styles.DraculaTheme())
+	g1 := styles.ThemeGen()
+	if g1 <= g0 {
+		t.Fatalf("ThemeGen after Apply = %d, want > %d", g1, g0)
+	}
+	styles.ApplyArtworkPalette("#090d0e", "#cde0f2", "#acc1e1", "#a5b5c4", "#8b9db7")
+	g2 := styles.ThemeGen()
+	if g2 <= g1 {
+		t.Fatalf("ThemeGen after ApplyArtworkPalette = %d, want > %d", g2, g1)
+	}
+	styles.ClearArtworkPalette()
+	g3 := styles.ThemeGen()
+	if g3 <= g2 {
+		t.Fatalf("ThemeGen after ClearArtworkPalette = %d, want > %d", g3, g2)
+	}
+}
+
+func TestNavTabStyles_OutOfRangeFallsBackToHome(t *testing.T) {
+	homeAct, homeKey, homeLbl, homeBorder, homeTitle := styles.NavTabStyles(styles.NavTabHomeIdx)
+	for _, idx := range []int{-1, styles.NavTabCount, 99} {
+		act, key, lbl, border, title := styles.NavTabStyles(idx)
+		if styles.ColorHex(act.GetBackground()) != styles.ColorHex(homeAct.GetBackground()) ||
+			styles.ColorHex(key.GetForeground()) != styles.ColorHex(homeKey.GetForeground()) ||
+			styles.ColorHex(lbl.GetForeground()) != styles.ColorHex(homeLbl.GetForeground()) ||
+			styles.ColorHex(border.GetForeground()) != styles.ColorHex(homeBorder.GetForeground()) ||
+			styles.ColorHex(title.GetForeground()) != styles.ColorHex(homeTitle.GetForeground()) {
+			t.Errorf("NavTabStyles(%d) did not match home tab styles", idx)
+		}
+	}
+}
+
+func TestApply_AltPoolFallbackAndWhiteForegroundOnLightTheme(t *testing.T) {
+	t.Cleanup(func() { styles.Apply(styles.DefaultTheme()) })
+
+	th := styles.DefaultTheme()
+	// Light background + dark accent exercises contrastRatio(white, c) > contrastRatio(ColorBg, c)
+	// and low-luminance channel (#000000) in relativeLuminance.
+	th.Bg = "#f8f9fa"
+	th.Primary = "#c084fc" // altPool[0]
+	th.Subtle = "#34d399"  // fallbacks[2]
+	th.Active = "#34d399"  // collides with tab 1 and fallbacks[2], forcing altPool scan past altPool[0]
+	th.Accent = "#000000"  // dark tab color needing white foreground on light Bg
+	styles.Apply(th)
+
+	seen := make(map[string]bool, styles.NavTabCount)
+	for i := range styles.NavTabCount {
+		hex := styles.ColorHex(styles.NavTabColors[i])
+		if seen[hex] {
+			t.Errorf("duplicate nav tab color %s at index %d", hex, i)
+		}
+		seen[hex] = true
+	}
+	act, _, _, _, _ := styles.NavTabStyles(styles.NavTabAboutIdx)
+	if got := styles.ColorHex(act.GetForeground()); got != "#ffffff" {
+		t.Errorf("light theme dark tab foreground = %q, want #ffffff", got)
+	}
+}
+
+func TestLerpColor_BoundsAndMidpoint(t *testing.T) {
+	a := color.RGBA{R: 0, G: 100, B: 200, A: 255}
+	b := color.RGBA{R: 200, G: 200, B: 0, A: 255}
+
+	if got := styles.ColorHex(styles.LerpColor(a, b, 0)); got != "#0064c8" {
+		t.Errorf("LerpColor(t=0) = %q, want #0064c8", got)
+	}
+	if got := styles.ColorHex(styles.LerpColor(a, b, -0.5)); got != "#0064c8" {
+		t.Errorf("LerpColor(t=-0.5) = %q, want #0064c8", got)
+	}
+	if got := styles.ColorHex(styles.LerpColor(a, b, 1)); got != "#c8c800" {
+		t.Errorf("LerpColor(t=1) = %q, want #c8c800", got)
+	}
+	if got := styles.ColorHex(styles.LerpColor(a, b, 2)); got != "#c8c800" {
+		t.Errorf("LerpColor(t=2) = %q, want #c8c800", got)
+	}
+	if got := styles.ColorHex(styles.LerpColor(a, b, 0.5)); got != "#649664" {
+		t.Errorf("LerpColor(t=0.5) = %q, want #649664", got)
+	}
+}
+
+func TestLoadTheme_ValidationOversizedAndCorruptJSON(t *testing.T) {
+	dir := t.TempDir()
+	for _, bad := range []string{".", "..", strings.Repeat("a", 129)} {
+		theme, err := styles.LoadTheme(bad, dir)
+		if err == nil {
+			t.Errorf("LoadTheme(%q) succeeded, expected error", bad)
+		}
+		if theme.Primary != styles.DefaultTheme().Primary {
+			t.Errorf("LoadTheme(%q) returned non-default theme", bad)
+		}
+	}
+
+	themesDir := filepath.Join(dir, "themes")
+	if err := os.MkdirAll(themesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized file (> 256 KiB).
+	big := strings.Repeat(" ", 256*1024+1)
+	if err := os.WriteFile(filepath.Join(themesDir, "huge.json"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := styles.LoadTheme("huge", dir); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("LoadTheme(huge) = %v, want exceeds error", err)
+	}
+
+	// Corrupt JSON.
+	if err := os.WriteFile(filepath.Join(themesDir, "corrupt.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := styles.LoadTheme("corrupt", dir); err == nil || !strings.Contains(err.Error(), "parsing JSON") {
+		t.Errorf("LoadTheme(corrupt) = %v, want parsing JSON error", err)
 	}
 }

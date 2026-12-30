@@ -11,6 +11,8 @@ import (
 	"github.com/simone-vibes/vibez/internal/version"
 )
 
+var openURL = openurl.Open
+
 // AboutModel renders the About & support information.
 type AboutModel struct {
 	width  int
@@ -37,7 +39,7 @@ func (a *AboutModel) Update(msg tea.KeyPressMsg) tea.Cmd {
 	if k == "enter" || k == "d" {
 		a.status = "✓ Opening donation link..."
 		return func() tea.Msg {
-			_ = openurl.Open("https://ko-fi.com/pelpsi")
+			_ = openURL("https://ko-fi.com/pelpsi")
 			return nil
 		}
 	}

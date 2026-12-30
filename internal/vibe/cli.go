@@ -17,6 +17,12 @@ import (
 
 const maxCLIOutputBytes = 64 << 10 // 64 KiB cap on CLI stdout/stderr
 
+var (
+	runtimeGOOS = runtime.GOOS
+	osMkdirTemp = os.MkdirTemp
+	osEnviron   = os.Environ
+)
+
 // limitedBuffer buffers up to max bytes and silently discards excess writes
 // so concurrent child stdout/stderr draining cannot deadlock or exhaust memory.
 // It is safe for concurrent writes and reads.
@@ -146,7 +152,7 @@ func LookPathCLI(agent string) (string, error) {
 	}
 	for _, dir := range extraCLIBinDirs() {
 		cand := filepath.Join(dir, canon)
-		if runtime.GOOS == "windows" {
+		if runtimeGOOS == "windows" {
 			for _, ext := range []string{".exe", ".cmd", ".bat"} {
 				if isExecutableFile(cand + ext) {
 					return cand + ext, nil
@@ -178,7 +184,7 @@ func isExecutableFile(path string) bool {
 	if err != nil || info.IsDir() {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	if runtimeGOOS == "windows" {
 		return true
 	}
 	return info.Mode()&0o111 != 0
@@ -231,7 +237,7 @@ func (p *CLIPlanner) Plan(ctx context.Context, req PlanRequest) (*VibePlan, erro
 		bin = resolved
 	}
 
-	tmpDir, err := os.MkdirTemp("", "vibez-vibe-*")
+	tmpDir, err := osMkdirTemp("", "vibez-vibe-*")
 	if err != nil {
 		return nil, fmt.Errorf("create hermetic temp dir: %w", err)
 	}
@@ -521,7 +527,7 @@ func scrubbedCLIEnv(overrides ...string) []string {
 		}
 	}
 
-	raw := os.Environ()
+	raw := osEnviron()
 	out := make([]string, 0, len(raw)+len(overrides)+2)
 	var pathVal string
 	for _, kv := range raw {

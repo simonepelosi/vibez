@@ -23,6 +23,10 @@ func TestMain(m *testing.M) {
 		}
 	}
 
+	// Never launch a real OS browser during unit tests even if a test forgets
+	// to install its own openBrowser mock.
+	openBrowser = func(string) error { return nil }
+
 	code := m.Run()
 
 	_ = os.RemoveAll(tmp)

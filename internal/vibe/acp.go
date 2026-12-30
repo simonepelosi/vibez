@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,7 +86,7 @@ func LookPathACP(agent string) (string, error) {
 	}
 	for _, dir := range extraCLIBinDirs() {
 		cand := filepath.Join(dir, canon)
-		if runtime.GOOS == "windows" {
+		if runtimeGOOS == "windows" {
 			for _, ext := range []string{".exe", ".cmd", ".bat"} {
 				if isExecutableFile(cand + ext) {
 					return cand + ext, nil
@@ -209,8 +208,13 @@ type acpProc struct {
 	closeOnce sync.Once
 }
 
+var (
+	acpExecCommand = exec.Command
+	startACPProcFn = startACPProc
+)
+
 func startACPProc(ctx context.Context, agent, bin, model string) (*acpProc, error) {
-	tmpDir, err := os.MkdirTemp("", "vibez-acp-*")
+	tmpDir, err := osMkdirTemp("", "vibez-acp-*")
 	if err != nil {
 		return nil, fmt.Errorf("create acp temp dir: %w", err)
 	}
@@ -230,7 +234,7 @@ func startACPProc(ctx context.Context, agent, bin, model string) (*acpProc, erro
 
 	// Do not bind the warm subprocess lifetime to the first request's ctx so
 	// subsequent prompts can reuse it until idle TTL or explicit Close().
-	cmd := exec.Command(bin, args...) //nolint:gosec // G204: bin resolved from allowlisted ACP agent
+	cmd := acpExecCommand(bin, args...) //nolint:gosec // G204: bin resolved from allowlisted ACP agent
 	configureSubprocessGroup(cmd)
 	cmd.Dir = tmpDir
 	cmd.Env = scrubbedCLIEnv(extraEnv...)
@@ -875,7 +879,7 @@ func (pool *ACPPool) runPrompt(ctx context.Context, agent, bin, model, sysPrompt
 	}
 
 	if proc == nil {
-		started, startErr := startACPProc(effCtx, agent, bin, model)
+		started, startErr := startACPProcFn(effCtx, agent, bin, model)
 		if startErr != nil {
 			if pool.isClosed() {
 				return "", TokenUsage{}, errors.New("acp pool closed")

@@ -54,6 +54,8 @@ func socketDirs() []string {
 	return unique
 }
 
+var currentUID = os.Getuid
+
 // dialIPCPath connects to the Discord IPC Unix domain socket at path after
 // verifying that it is a Unix socket owned by the current user and that the
 // listening peer process also belongs to the current user.
@@ -65,7 +67,7 @@ func dialIPCPath(path string) (net.Conn, error) {
 	if info.Mode()&os.ModeSocket == 0 {
 		return nil, errors.New("discord ipc path is not a socket")
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != currentUID() {
 		return nil, errors.New("discord ipc socket is owned by another user")
 	}
 	conn, err := (&net.Dialer{Timeout: defaultTimeout}).DialContext(context.Background(), "unix", path)

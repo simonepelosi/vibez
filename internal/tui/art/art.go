@@ -105,6 +105,11 @@ func FetchAndDecode(ctx context.Context, client *http.Client, url string, maxByt
 	return fetchAndDecode(ctx, client, url, maxBytes, testing.Testing())
 }
 
+var (
+	httpNewRequestWithContext = http.NewRequestWithContext
+	imageDecodeConfig         = image.DecodeConfig
+)
+
 func fetchAndDecode(ctx context.Context, client *http.Client, url string, maxBytes int64, allowPlainHTTP bool) (image.Image, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("fetch artwork: nil context")
@@ -145,7 +150,7 @@ func fetchAndDecode(ctx context.Context, client *http.Client, url string, maxByt
 	if client == nil {
 		return nil, fmt.Errorf("fetch artwork: nil http client")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // G107: URL scheme is explicitly limited to http/https above before fetching artwork
+	req, err := httpNewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // G107: URL scheme is explicitly limited to http/https above before fetching artwork
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +200,7 @@ func decodeBounded(r io.Reader, maxBytes int64) (image.Image, error) {
 	if int64(len(buf)) > maxBytes {
 		return nil, fmt.Errorf("decode artwork: exceeds max bytes %d", maxBytes)
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(buf))
+	cfg, _, err := imageDecodeConfig(bytes.NewReader(buf))
 	if err != nil {
 		return nil, err
 	}

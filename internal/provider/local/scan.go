@@ -56,6 +56,27 @@ type scanResult struct {
 	unreadable int
 }
 
+type cacheTempFile interface {
+	Name() string
+	Chmod(fs.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+var (
+	walkDir        = filepath.WalkDir
+	osUserCacheDir = os.UserCacheDir
+	jsonMarshal    = json.Marshal
+	newScanTicker  = func(d time.Duration) (<-chan time.Time, func()) {
+		t := time.NewTicker(d)
+		return t.C, t.Stop
+	}
+	createCacheTempFile = func(dir, pattern string) (cacheTempFile, error) {
+		return os.CreateTemp(dir, pattern)
+	}
+)
+
 // isLosslessExt reports whether ext can contain lossless audio supported by Matcher.
 // Notice .m4a requires inspecting container metadata (alac vs mp4a), which happens
 // once during trackFromFile via LocalFormat rather than opening the file twice.
@@ -111,7 +132,7 @@ func scanDirectoryWithParser(
 		})
 	}
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := walkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -266,15 +287,15 @@ func startScanHeartbeat(ctx context.Context, interval time.Duration, tickFn func
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		tickCh, stopTicker := newScanTicker(interval)
+		defer stopTicker()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-done:
 				return
-			case <-ticker.C:
+			case <-tickCh:
 				if ctx.Err() != nil {
 					return
 				}
@@ -422,7 +443,7 @@ func sanitizeCachedFormat(path, cachedFmt string) string {
 }
 
 func scanCachePath(dir string) string {
-	cacheRoot, err := os.UserCacheDir()
+	cacheRoot, err := osUserCacheDir()
 	if err != nil || cacheRoot == "" || !filepath.IsAbs(cacheRoot) {
 		return ""
 	}
@@ -499,7 +520,7 @@ func saveScanCache(path, dir string, entries map[string]cachedTrackEntry) {
 	if !isSafeCacheNode(parent, true) {
 		return
 	}
-	payload, err := json.Marshal(scanCacheFile{
+	payload, err := jsonMarshal(scanCacheFile{
 		Version: scanCacheVersion,
 		Dir:     filepath.Clean(dir),
 		Entries: entries,
@@ -507,7 +528,7 @@ func saveScanCache(path, dir string, entries map[string]cachedTrackEntry) {
 	if err != nil {
 		return
 	}
-	f, err := os.CreateTemp(parent, "local-scan-*.tmp")
+	f, err := createCacheTempFile(parent, "local-scan-*.tmp")
 	if err != nil {
 		return
 	}

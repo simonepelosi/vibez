@@ -169,6 +169,13 @@ func BuiltinThemeNames() []string {
 
 const maxThemeFileBytes = 256 * 1024
 
+// Package-level seams for testing error paths in LoadTheme.
+var (
+	osOpen   = os.Open
+	sameFile = os.SameFile
+	readAll  = io.ReadAll
+)
+
 func validateThemeName(name string) error {
 	if name == "" || name == "." || name == ".." || len(name) > 128 {
 		return fmt.Errorf("invalid theme name")
@@ -211,16 +218,16 @@ func LoadTheme(name, configDir string) (Theme, error) {
 	if !linfo.Mode().IsRegular() {
 		return DefaultTheme(), fmt.Errorf("theme %q: not a regular file", name)
 	}
-	f, err := os.Open(path) //nolint:gosec // theme name validated above; user config dir
+	f, err := osOpen(path)
 	if err != nil {
 		return DefaultTheme(), fmt.Errorf("theme %q: %w", name, err)
 	}
 	defer func() { _ = f.Close() }()
 	finfo, err := f.Stat()
-	if err != nil || !os.SameFile(linfo, finfo) {
+	if err != nil || !sameFile(linfo, finfo) {
 		return DefaultTheme(), fmt.Errorf("theme %q: file changed while opening", name)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxThemeFileBytes+1))
+	data, err := readAll(io.LimitReader(f, maxThemeFileBytes+1))
 	if err != nil {
 		return DefaultTheme(), fmt.Errorf("theme %q: %w", name, err)
 	}

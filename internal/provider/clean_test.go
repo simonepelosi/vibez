@@ -94,3 +94,34 @@ func TestClean_CRAndCombiningMarksDoS(t *testing.T) {
 		t.Fatalf("Clean(zalgo) len=%d (%q), want len=%d (%q)", len(got), got, len(want), want)
 	}
 }
+
+func TestScrubInvalidUTF8(t *testing.T) {
+	if got := scrubInvalidUTF8("valid utf-8 ♪"); got != "valid utf-8 ♪" {
+		t.Fatalf("scrubInvalidUTF8(valid) = %q, want %q", got, "valid utf-8 ♪")
+	}
+	if got := scrubInvalidUTF8("a\xff\xc3b"); got != "ab" {
+		t.Fatalf("scrubInvalidUTF8(invalid) = %q, want %q", got, "ab")
+	}
+}
+
+func TestClean_InvalidUTF8SurvivingFirstStrip(t *testing.T) {
+	// A truncated/malformed UTF-8 lead byte followed by ESC is passed through by
+	// ansi.Strip in Utf8State, triggering the second-pass scrubInvalidUTF8 +
+	// ansi.Strip.
+	if got := Clean("\xc3\x1b[31mred\x1b[0m"); got != "red" {
+		t.Fatalf("Clean(lead byte + CSI) = %q, want %q", got, "red")
+	}
+
+	// After the first scrub removes \xc3, the remaining string is valid UTF-8
+	// containing an OSC sequence whose body has a 4-byte rune (\xf0\x9c\x80\x80)
+	// whose second byte (0x9c) is ST; ansi.Strip terminates the OSC on 0x9c and
+	// emits the trailing \x80\x80 continuation bytes, exercising the final
+	// UTF-8 safety guard in clean.
+	in := "ok\xc3\x1b]0;\xf0\x9c\x80\x80tail"
+	if got := Clean(in); got != "oktail" {
+		t.Fatalf("Clean(OSC splitting 4-byte UTF-8) = %q, want %q", got, "oktail")
+	}
+	if got := CleanLines(in); got != "oktail" {
+		t.Fatalf("CleanLines(OSC splitting 4-byte UTF-8) = %q, want %q", got, "oktail")
+	}
+}

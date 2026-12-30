@@ -226,12 +226,39 @@ func (r Result) Advice() string {
 	}
 }
 
-// executable is indirected so tests can point the self-replace at a temp file
-// instead of the test binary.
-var executable = os.Executable
+// executable, rename, and OS/test seams are indirected so tests can exercise
+// self-update, Windows retry, and error paths deterministically.
+var (
+	executable    = os.Executable
+	rename        = os.Rename
+	currentGOOS   = runtime.GOOS
+	releaseAPIURL = apiURL
+	mkdirTemp     = os.MkdirTemp
+	chmodFile     = os.Chmod
+	readFileFn    = os.ReadFile
+	sleepFn       = time.Sleep
 
-// rename is indirected so tests can make a replacement fail part way through.
-var rename = os.Rename
+	maxDownloadBytes int64 = maxDownloadSize
+	maxBinaryBytes   int64 = maxBinarySize
+
+	createFile = func(name string) (io.WriteCloser, error) {
+		return os.Create(name) //nolint:gosec // callers only pass paths inside our own tmpDir
+	}
+	openZipEntry = func(zf *zip.File) (io.ReadCloser, error) {
+		return zf.Open()
+	}
+	createTempFile = func(dir, pattern string) (stagedFile, error) {
+		return os.CreateTemp(dir, pattern)
+	}
+)
+
+type stagedFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
 
 // CheckAndUpdate checks GitHub for a newer release. If one is found it
 // downloads, verifies the SHA-256 checksum, and installs it in-place.
@@ -247,7 +274,7 @@ var rename = os.Rename
 // updates moved aside, even when noUpdate is true, since they are there either
 // way.
 func CheckAndUpdate(current string, noUpdate bool, log func(string)) string {
-	if runtime.GOOS == "windows" {
+	if currentGOOS == "windows" {
 		if exe, err := selfPath(); err == nil {
 			removeAside(exe)
 		}
@@ -258,7 +285,7 @@ func CheckAndUpdate(current string, noUpdate bool, log func(string)) string {
 	if !shouldCheck() {
 		return ""
 	}
-	return update(apiURL, current, true, log).Exe
+	return update(releaseAPIURL, current, true, log).Exe
 }
 
 // UpdateNow asks GitHub straight away, ignoring the once-a-day window, and
@@ -269,7 +296,7 @@ func CheckAndUpdate(current string, noUpdate bool, log func(string)) string {
 // With noUpdate set it still reports whether a newer release exists, and
 // installs nothing.
 func UpdateNow(current string, noUpdate bool, log func(string)) Result {
-	return update(apiURL, current, !noUpdate, log)
+	return update(releaseAPIURL, current, !noUpdate, log)
 }
 
 // update is the testable core. api is the releases endpoint, and install says
@@ -350,7 +377,7 @@ func update(api, current string, install bool, log func(string)) Result {
 
 	log(fmt.Sprintf("Downloading update %s…", rel.TagName))
 
-	tmpDir, err := os.MkdirTemp("", "vibez-update-*")
+	tmpDir, err := mkdirTemp("", "vibez-update-*")
 	if err != nil {
 		return res
 	}
@@ -374,12 +401,12 @@ func update(api, current string, install bool, log func(string)) Result {
 		_ = os.RemoveAll(tmpDir)
 		return res
 	}
-	if err := os.Chmod(newBin, 0o755); err != nil { //nolint:gosec // executables require 0755
+	if err := chmodFile(newBin, 0o755); err != nil { //nolint:gosec // executables require 0755
 		_ = os.RemoveAll(tmpDir)
 		return res
 	}
 
-	data, err := os.ReadFile(newBin) //nolint:gosec // path comes from our own tmpDir
+	data, err := readFileFn(newBin)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return res
@@ -440,16 +467,16 @@ func downloadFile(rawURL, dst string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download: unexpected status %d", resp.StatusCode)
 	}
-	f, err := os.Create(dst) //nolint:gosec // dst is a path inside our own tmpDir
+	f, err := createFile(dst)
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadSize+1))
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if closeErr := f.Close(); closeErr != nil && err == nil {
 		err = closeErr
 	}
-	if err == nil && n > maxDownloadSize {
-		err = fmt.Errorf("download exceeds the %d byte limit", maxDownloadSize)
+	if err == nil && n > maxDownloadBytes {
+		err = fmt.Errorf("download exceeds the %d byte limit", maxDownloadBytes)
 	}
 	return err
 }
@@ -604,7 +631,7 @@ func extractZipBinary(zipPath, binaryName, dst string) error {
 		if zf.UncompressedSize64 > maxBinarySize {
 			return fmt.Errorf("%s is %d bytes in the archive, over the %d byte limit", zf.Name, zf.UncompressedSize64, maxBinarySize)
 		}
-		rc, err := zf.Open()
+		rc, err := openZipEntry(zf)
 		if err != nil {
 			return err
 		}
@@ -620,16 +647,16 @@ func extractZipBinary(zipPath, binaryName, dst string) error {
 // writeBinary copies r to dst, rejecting streams exceeding maxBinarySize so
 // that no archive can decompress into an unbounded or silently truncated file.
 func writeBinary(dst string, r io.Reader) error {
-	out, err := os.Create(dst) //nolint:gosec // dst is a path inside our own tmpDir
+	out, err := createFile(dst)
 	if err != nil {
 		return err
 	}
-	n, copyErr := io.Copy(out, io.LimitReader(r, maxBinarySize+1))
+	n, copyErr := io.Copy(out, io.LimitReader(r, maxBinaryBytes+1))
 	if closeErr := out.Close(); closeErr != nil && copyErr == nil {
 		copyErr = closeErr
 	}
-	if copyErr == nil && n > maxBinarySize {
-		copyErr = fmt.Errorf("binary exceeds the %d byte limit", maxBinarySize)
+	if copyErr == nil && n > maxBinaryBytes {
+		copyErr = fmt.Errorf("binary exceeds the %d byte limit", maxBinaryBytes)
 	}
 	if copyErr != nil {
 		_ = os.Remove(dst)
@@ -674,7 +701,7 @@ func canReplace(exe string) bool {
 // directory: a plain rename over exe, or on Windows, which will not replace a
 // running executable, replaceRunningExe.
 func installBinary(exe string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(exe), filepath.Base(exe)+".*.new")
+	f, err := createTempFile(filepath.Dir(exe), filepath.Base(exe)+".*.new")
 	if err != nil {
 		return err
 	}
@@ -700,7 +727,7 @@ func installBinary(exe string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if runtime.GOOS == "windows" {
+	if currentGOOS == "windows" {
 		err = replaceRunningExe(staged, exe)
 	} else {
 		err = rename(staged, exe)
@@ -718,7 +745,7 @@ const (
 )
 
 func isSharingViolation(err error) bool {
-	if runtime.GOOS != "windows" || err == nil {
+	if currentGOOS != "windows" || err == nil {
 		return false
 	}
 	var errno syscall.Errno
@@ -733,7 +760,7 @@ func renameWithSharingRetry(src, dst string) error {
 			return err
 		}
 		if attempt < 19 {
-			time.Sleep(50 * time.Millisecond)
+			sleepFn(50 * time.Millisecond)
 		}
 	}
 	return err
