@@ -28,12 +28,59 @@ func (f *fakeGST) PlayURI(u string) {
 }
 func (f *fakeGST) Play()                   {}
 func (f *fakeGST) Pause()                  {}
-func (f *fakeGST) Seek(time.Duration)      {}
+func (f *fakeGST) Seek(d time.Duration)    { f.mu.Lock(); f.pos = d; f.mu.Unlock() }
 func (f *fakeGST) SetVolume(float64)       {}
 func (f *fakeGST) SetEqualizer([]float64)  {}
 func (f *fakeGST) Destroy()                {}
 func (f *fakeGST) Position() time.Duration { f.mu.Lock(); defer f.mu.Unlock(); return f.pos }
 func (f *fakeGST) Stop()                   { f.mu.Lock(); f.stopped++; f.mu.Unlock() }
+
+// Position updates stop while paused, so Seek has to report the new one.
+func TestLinuxSeekWhilePausedIsReported(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "a.flac")
+	if err := os.WriteFile(f, []byte("fLaC"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := newWithEngine(&fakeGST{})
+	defer func() { _ = p.Close() }()
+	id := "local:" + f
+	p.LoadTracks([]provider.Track{{ID: id, Title: "A"}})
+	_ = p.SetQueue([]string{id})
+	_ = p.Pause()
+	states := p.Subscribe()
+	wait := func(want time.Duration) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case s := <-states:
+				if s.Position == want && !s.Playing {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no paused state at %v", want)
+			}
+		}
+	}
+	for _, tc := range []struct{ to, want time.Duration }{
+		{10 * time.Second, 10 * time.Second},
+		{30 * time.Second, 30 * time.Second},
+		{-time.Second, 0},
+	} {
+		_ = p.Seek(tc.to)
+		wait(tc.want)
+	}
+
+	// After the queue ends, Play starts the track over, so there is no
+	// position to move.
+	_ = p.Next()
+	_ = p.Seek(20 * time.Second)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.state.Position != 0 {
+		t.Errorf("position after the end = %v, want 0", p.state.Position)
+	}
+}
 
 func TestLinuxRemoveLastTrackResetsIndexAndNextDoesNotPanic(t *testing.T) {
 	dir := t.TempDir()

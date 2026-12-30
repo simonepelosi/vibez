@@ -232,8 +232,20 @@ func (p *Player) Previous() error {
 	return nil
 }
 
+// Seek reports the new position itself, because pollState stops while paused.
 func (p *Player) Seek(pos time.Duration) error {
+	pos = max(0, pos)
+	p.mu.Lock()
+	loaded := p.state.Track != nil && !p.ended
+	if loaded {
+		p.state.Position = pos
+	}
+	s := p.state
+	p.mu.Unlock()
 	p.gst.Seek(pos)
+	if loaded {
+		p.broadcast(s)
+	}
 	return nil
 }
 
