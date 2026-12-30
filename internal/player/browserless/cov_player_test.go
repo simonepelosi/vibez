@@ -1017,3 +1017,17 @@ func TestCovPlayerProviderPlaylistResolveAndLoadPaths(t *testing.T) {
 	afterPrepare = nil
 	mu.Unlock()
 }
+
+func TestLoadQueueAndInsertNextEmptyBranches(t *testing.T) {
+	p := &Player{}
+	wantErr := errors.New("load failed")
+	if err := p.LoadQueue(func() ([]provider.Track, error) { return nil, wantErr }, provider.Container{}); !errors.Is(err, wantErr) {
+		t.Fatalf("LoadQueue error = %v, want %v", err, wantErr)
+	}
+	if err := p.LoadQueue(func() ([]provider.Track, error) { return nil, nil }, provider.Container{}); err != nil {
+		t.Fatalf("LoadQueue empty = %v, want nil", err)
+	}
+	if err := p.InsertNext(nil); err != nil {
+		t.Fatalf("InsertNext(nil) = %v, want nil", err)
+	}
+}

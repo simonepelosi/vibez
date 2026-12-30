@@ -646,3 +646,59 @@ func TestHandler_Control_AllActionsAndErrors(t *testing.T) {
 		t.Error("expected error for unsupported control action")
 	}
 }
+
+type queueLoaderNextInserterPlayer struct {
+	stubPlayer
+	loadedTracks  []provider.Track
+	loadQueueErr  error
+	insertedIDs   []string
+	insertNextErr error
+}
+
+func (p *queueLoaderNextInserterPlayer) LoadQueue(load func() ([]provider.Track, error), _ provider.Container) error {
+	if p.loadQueueErr != nil {
+		return p.loadQueueErr
+	}
+	tracks, err := load()
+	if err != nil {
+		return err
+	}
+	p.loadedTracks = tracks
+	return nil
+}
+
+func (p *queueLoaderNextInserterPlayer) InsertNext(ids []string) error {
+	p.insertedIDs = ids
+	return p.insertNextErr
+}
+
+func TestHandler_QueueLoaderAndNextInserter(t *testing.T) {
+	ctx := t.Context()
+	plyr := &queueLoaderNextInserterPlayer{stubPlayer: stubPlayer{state: &player.State{}}}
+	prov := &stubProvider{
+		catalogTracks: []provider.Track{
+			{ID: "t1", Title: "One"},
+			{ID: "t2", Title: "Two"},
+		},
+	}
+	h := &Handler{Player: plyr, Provider: prov}
+
+	if _, err := h.PlayTracks(ctx, PlayTracksParams{PlaylistID: "pl.cat", StartIndex: 1}); err != nil {
+		t.Fatalf("PlayTracks catalog via queueLoader: %v", err)
+	}
+	if len(plyr.loadedTracks) != 1 || plyr.loadedTracks[0].ID != "t2" {
+		t.Fatalf("loadedTracks = %+v, want [t2]", plyr.loadedTracks)
+	}
+
+	if _, err := h.QueueTracks(ctx, QueueTracksParams{TrackIDs: []string{"n1"}, PlayNext: true}); err != nil {
+		t.Fatalf("QueueTracks via nextInserter: %v", err)
+	}
+	if len(plyr.insertedIDs) != 1 || plyr.insertedIDs[0] != "n1" {
+		t.Fatalf("insertedIDs = %v, want [n1]", plyr.insertedIDs)
+	}
+
+	plyr.insertNextErr = errors.New("queue changed")
+	if _, err := h.QueueTracks(ctx, QueueTracksParams{TrackIDs: []string{"n2"}, PlayNext: true}); err == nil {
+		t.Fatal("expected InsertNext error")
+	}
+}
