@@ -187,20 +187,21 @@ jobs:
           trap 'git worktree remove --force /tmp/bench-base || true' EXIT
           (cd /tmp/bench-base && go test -mod=readonly -run='^$' -bench=. -benchmem -benchtime=50ms -count=6 ./...) | tee bench-before.txt
 
-          "$(go env GOPATH)/bin/benchstat" before=bench-before.txt after=bench-after.txt > benchstat.txt
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+          benchstat_bin="$(go env GOPATH)/bin/benchstat"
+          "$benchstat_bin" before=bench-before.txt after=bench-after.txt > benchstat.txt
+          "$benchstat_bin" -format csv before=bench-before.txt after=bench-after.txt > benchstat.csv 2>/dev/null
 
           mkdir -p /tmp/pr-benchmark
           printf '%s\n' "${PR_NUMBER}" > /tmp/pr-benchmark/pr-number.txt
-          {
-            echo "<!-- vibez-benchmark-summary -->"
-            echo "## Go Benchmarks (before vs after)"
-            echo ""
-            echo "Base (\`${BASE_REF}\` @ \`${BASE_SHA:0:7}\`) → PR (\`${HEAD_SHA:0:7}\`) · \`ubuntu-latest\` · \`-benchtime=50ms -count=6\`"
-            echo ""
-            echo '```text'
-            cat benchstat.txt
-            echo '```'
-          } > /tmp/pr-benchmark/comment.md
+          python3 .github/scripts/format_benchstat.py \
+            --csv benchstat.csv \
+            --raw benchstat.txt \
+            --base-ref "${BASE_REF}" \
+            --base-sha "${BASE_SHA}" \
+            --head-sha "${HEAD_SHA}" \
+            --output /tmp/pr-benchmark/comment.md
 
           cat /tmp/pr-benchmark/comment.md >> "$GITHUB_STEP_SUMMARY"
 
