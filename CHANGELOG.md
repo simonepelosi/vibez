@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-30
+
+### Added
+- **Full-screen Now Playing view (`:art full`, #356, refs #353)** — fills the terminal window with the Now Playing card, rendering a large static cover alongside track metadata, progress bar, and transport controls without changing the saved `:art` config setting. Press `esc` (or click the Home tab / run `:art full` or `:art`) to leave; opening panels, search, the command palette, Vibe input, or the Discovery metric picker temporarily restores the normal layout and returns to full screen when closed, while keyboard and mouse handlers ignore the hidden Queue/Vibe cards while full screen is active (thanks to `@ianswope`).
+
+### Changed
+- **Readable PR benchmark summary comments (#357)** — replaced the raw multi-table `benchstat` text dump in PR comments with compact Markdown tables generated from `benchstat -format csv` (`.github/scripts/format_benchstat.py`), highlighting only notable changes up front and collapsing full per-package tables and raw `benchstat` output into `<details>` sections.
+
 ## [2.7.2] — 2026-12-30
 
 ### Fixed
