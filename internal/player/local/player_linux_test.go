@@ -251,3 +251,24 @@ func TestLinuxVolumeIsReported(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxModeChangesReportTheLivePosition(t *testing.T) {
+	fg := &fakeGST{pos: 42 * time.Second} // as after seeking while paused
+	p := newWithEngine(fg)
+	defer func() { _ = p.Close() }()
+	states := p.Subscribe()
+	for name, change := range map[string]func() error{
+		"shuffle": func() error { return p.SetShuffle(true) },
+		"repeat":  func() error { return p.SetRepeat(player.RepeatModeAll) },
+	} {
+		_ = change()
+		select {
+		case s := <-states:
+			if s.Position != fg.pos {
+				t.Errorf("%s sent position %v, want %v", name, s.Position, fg.pos)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s sent no state", name)
+		}
+	}
+}
