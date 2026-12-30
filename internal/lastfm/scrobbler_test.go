@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simone-vibes/vibez/internal/player"
@@ -405,4 +406,56 @@ func TestScrobbleOnTrackChange_SuccessErrorAndEarlyReturn(t *testing.T) {
 		t.Fatalf("method = %q, want track.scrobble", req.method)
 	}
 	waitLog(t, logs, "[lastfm] scrobble error:")
+}
+
+// TestRepeatedPlaysCountSeparately plays a 3-minute song several times in a
+// row. The player gives each play its own PlayID and nothing else changes.
+func TestRepeatedPlaysCountSeparately(t *testing.T) {
+	const half = 90 * time.Second
+	for _, tc := range []struct {
+		name       string
+		listens    []time.Duration
+		pause      bool // pause for a minute halfway through each play
+		scrobbles  int
+		nowPlaying int
+	}{
+		{"full plays", []time.Duration{2 * half, 2 * half, 2 * half}, false, 3, 3},
+		{"short plays do not add up", []time.Duration{40 * time.Second, 40 * time.Second, 40 * time.Second}, false, 0, 3},
+		{"only the long play counts", []time.Duration{40 * time.Second, 2 * half}, false, 1, 2},
+		{"a pause is not a new play", []time.Duration{2 * half}, true, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, tr, _ := newTestScrobblerWithTransport()
+				track := &provider.Track{Title: "Song", Artist: "Artist", Duration: 2 * half}
+				st := player.State{Track: track, Playing: true, RepeatMode: player.RepeatModeOne}
+				for _, listen := range tc.listens {
+					st.PlayID++
+					s.Update(st)
+					time.Sleep(listen / 2)
+					if tc.pause {
+						st.Playing = false
+						s.Update(st)
+						time.Sleep(time.Minute)
+						st.Playing = true
+					}
+					s.Update(st)
+					time.Sleep(listen / 2)
+					s.Update(st)
+				}
+				synctest.Wait()
+
+				got := map[string]int{}
+				for len(tr.reqs) > 0 {
+					got[(<-tr.reqs).method]++
+				}
+				if got["track.scrobble"] != tc.scrobbles {
+					t.Errorf("scrobbles = %d, want %d", got["track.scrobble"], tc.scrobbles)
+				}
+				if got["track.updateNowPlaying"] != tc.nowPlaying {
+					t.Errorf("now playing updates = %d, want %d", got["track.updateNowPlaying"], tc.nowPlaying)
+				}
+			})
+		})
+	}
 }
