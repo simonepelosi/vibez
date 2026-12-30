@@ -80,7 +80,7 @@ Prefer playing offline? Launch `vibez --local` to play local audio files directl
 
 ### 🖼️ Terminal UI, Cover Art & Themes
 
-- **Album-art view (`:art`)** — renders track artwork as dithered Unicode sextants (or half-blocks on Terminal.app) in 256+ color terminals
+- **Album-art view (`:art`)** — renders track artwork as dithered Unicode sextants (or half-blocks on Terminal.app) in 256+ color terminals; `:art full` fills the window with it
 - **Vim-first UX** — `j`/`k`/`gg`/`G` navigation, `:` command palette with Tab completion, `:debug-logs` viewer, and an animated bear mascot that dances while music plays
 - **Built-in & custom themes** — ships with `default`, `dracula`, `gruvbox`, and `nord`, plus hot-customisable JSON palettes
 
@@ -408,6 +408,7 @@ Press `:` anywhere to open the command bar. Use `↑`/`↓` (`ctrl+p`/`ctrl+n`) 
 | `:seek <seconds>` | Seek to an absolute timestamp (or `:seek` to print current timestamp) |
 | `:quality <high\|standard\|256\|64>` | Switch Apple Music AAC bitrate (`256` or `64` kbps) |
 | `:art` | Toggle cover-art mode in the Now Playing panel (saved to config) |
+| `:art full` | Toggle a full-screen Now Playing view with a large cover (`esc` to leave) |
 | `:debug-logs` | Toggle the debug log panel |
 | `:rescan` | Rescan local music directory in the background (hybrid mode) |
 | `:about` | Open the About & support panel |

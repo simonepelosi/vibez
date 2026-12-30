@@ -401,6 +401,7 @@ type Model struct {
 	// fetched per track and the rendered lines are cached per size so they
 	// only re-render on a track change or a resize.
 	artMode          bool
+	fullArt          bool                                 // :art full, this session only; see fullArtActive
 	renderArt        func(image.Image, art.Size) []string // cover renderer, see artRenderer
 	artwork          artworkCache
 	artworkGen       int
@@ -554,6 +555,7 @@ type statusCacheKey struct {
 	debugView         bool
 	vibeFocused       bool
 	activePanel       int
+	fullArt           bool
 	libraryCanPlayAll bool
 	discoveryEnabled  bool
 	vibePicker        bool
@@ -1008,11 +1010,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.artwork = artworkCache{url: s.Track.ArtworkURL, rendered: map[art.Size][]string{}}
 				// Only download covers while the art view is active; toggling
 				// :art on fetches the current track's cover on demand.
-				if m.artMode {
+				if m.wantsArt() {
 					cmds = append(cmds, m.fetchArtworkCmd(s.Track.ArtworkURL, m.artworkGen))
 				}
 			}
-			if m.artMode {
+			if m.wantsArt() {
 				if cmd := m.prefetchNextArtworkCmd(s.Track); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
@@ -2247,6 +2249,7 @@ var allCommands = []cmdEntry{
 	{"vol", "vol <0-100|+n|-n>", "Set, raise, or lower volume (e.g. vol 80, vol +10, vol -5)"},
 	{"quality", "quality <high|standard|256|64>", "Set Apple Music AAC bitrate"},
 	{"art", "art", "Toggle album-art view (cover + track info instead of the bar)"},
+	{"art full", "art full", "Toggle a full-screen Now Playing view with a large cover"},
 	{"mute", "mute", "Toggle mute"},
 	{"login", "login", "Connect or re-authenticate your Apple Music account"},
 	{"logout", "logout", "Log out and clear saved Apple Music user token"},
@@ -2341,6 +2344,17 @@ func (m *Model) moveCmdSuggestion(delta int) {
 	m.cmdSuggIdx = min(len(suggs)-1, max(0, idx+delta))
 }
 
+// checkArtColor reports whether the terminal can show covers, and tells the
+// user when it can't.
+func (m *Model) checkArtColor() bool {
+	if m.supportsArtColor != nil && m.supportsArtColor() {
+		return true
+	}
+	m.errMsg = "album art needs a terminal with at least 256 colours"
+	m.errExpiry = time.Now().Add(3 * time.Second)
+	return false
+}
+
 func (m *Model) executeCommand(cmd string) tea.Cmd {
 	switch {
 	case cmd == "q" || cmd == "quit":
@@ -2397,12 +2411,25 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 			return nil
 		}
 		return m.startDiscovery(false, n)
-	case cmd == "art":
-		if !m.artMode && (m.supportsArtColor == nil || !m.supportsArtColor()) {
-			m.errMsg = "album art needs a terminal with at least 256 colours"
-			m.errExpiry = time.Now().Add(3 * time.Second)
+	case cmd == "art full":
+		if m.fullArt {
+			m.fullArt = false
+			m.appendLog("[art] full-screen view off")
 			return nil
 		}
+		if !m.checkArtColor() {
+			return nil
+		}
+		m.fullArt = true
+		m.appendLog("[art] full-screen view on")
+		m.activePanel = -1
+		m.debugView = false
+		return m.fetchArtworkCmd(m.artwork.url, m.artworkGen)
+	case cmd == "art":
+		if !m.artMode && !m.checkArtColor() {
+			return nil
+		}
+		m.fullArt = false
 		m.artMode = !m.artMode
 		m.cfg.SetAlbumArt(m.artMode)
 		if err := m.cfg.Save(""); err != nil {
@@ -3746,6 +3773,13 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 		return m.vibe.Update(msg)
 	}
 
+	if k == "esc" && m.fullArtActive() {
+		m.fullArt = false
+		m.appendLog("[art] full-screen view off")
+		m.lastKey = ""
+		return nil
+	}
+
 	if k == "L" {
 		m.library.m.ResetTopLevel()
 		for i, p := range m.panels {
@@ -4025,13 +4059,13 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 		m.searchCursor = len([]rune(m.searchQuery))
 	case "j", "down":
 		m.lastKey = ""
-		if len(m.queueTracks) > 0 {
+		if len(m.queueTracks) > 0 && !m.fullArtActive() {
 			m.queueMiniOffset++
 		}
 
 	case "k", "up":
 		m.lastKey = ""
-		if m.queueMiniOffset > 0 {
+		if m.queueMiniOffset > 0 && !m.fullArtActive() {
 			m.queueMiniOffset--
 		}
 
@@ -5110,6 +5144,7 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 		debugView:         m.debugView,
 		vibeFocused:       vibeFocused,
 		activePanel:       m.activePanel,
+		fullArt:           m.fullArt,
 		libraryCanPlayAll: libraryCanPlayAll,
 		discoveryEnabled:  m.discovery.enabled,
 		vibePicker:        vibePicker,
@@ -5242,6 +5277,9 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 				discoverHint,
 				radioHint,
 				accent.Render(":q") + muted.Render(" quit"),
+			}
+			if m.fullArtActive() {
+				parts = append([]string{accent.Render("esc") + muted.Render(" exit full screen")}, parts...)
 			}
 		}
 		res = wrapFit(parts, dot, w)
