@@ -163,3 +163,42 @@ func TestFullArt_FetchesCoverOnTrackChange(t *testing.T) {
 		t.Error("track missing while the cover loads")
 	}
 }
+
+func TestFullArt_KeysLeaveHiddenQueueAlone(t *testing.T) {
+	m := newModernTestModel(t, newMockPlayer(), 140, 40)
+	m.queueTracks = make([]provider.Track, 100)
+	m.queueMiniOffset = 5
+	_ = m.executeCommand("art full")
+	down := tea.KeyPressMsg{Code: 'j', Text: "j"}
+	up := tea.KeyPressMsg{Code: 'k', Text: "k"}
+	for _, key := range []tea.KeyPressMsg{down, down, up, up, up} {
+		_ = m.handleKey(key)
+		if m.queueMiniOffset != 5 {
+			t.Fatalf("%q moved the hidden queue to %d", key.Text, m.queueMiniOffset)
+		}
+	}
+	_ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if _ = m.handleKey(down); m.queueMiniOffset != 6 {
+		t.Errorf("queue offset = %d after leaving, want 6", m.queueMiniOffset)
+	}
+}
+
+// With the Discovery picker open, esc closes the picker, not full screen.
+func TestFullArt_ExitHintOnlyWhileFullScreen(t *testing.T) {
+	m := newModernTestModel(t, newMockPlayer(), 140, 40)
+	hint := func() bool {
+		return strings.Contains(ansi.Strip(strings.Join(m.statusLines(m.statusWidth()), " ")), "exit full screen")
+	}
+	_ = m.executeCommand("art full")
+	if !hint() {
+		t.Error("no exit hint in full screen")
+	}
+	_ = m.handleKey(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	if !m.vibe.PickerActive() || hint() {
+		t.Errorf("picker open=%v, exit hint=%v, want true/false", m.vibe.PickerActive(), hint())
+	}
+	_ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if !m.fullArtActive() || !hint() {
+		t.Errorf("after closing the picker: full screen=%v, hint=%v, want true/true", m.fullArtActive(), hint())
+	}
+}

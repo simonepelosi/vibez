@@ -2414,12 +2414,14 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 	case cmd == "art full":
 		if m.fullArt {
 			m.fullArt = false
+			m.appendLog("[art] full-screen view off")
 			return nil
 		}
 		if !m.checkArtColor() {
 			return nil
 		}
 		m.fullArt = true
+		m.appendLog("[art] full-screen view on")
 		m.activePanel = -1
 		m.debugView = false
 		return m.fetchArtworkCmd(m.artwork.url, m.artworkGen)
@@ -3773,6 +3775,7 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 
 	if k == "esc" && m.fullArtActive() {
 		m.fullArt = false
+		m.appendLog("[art] full-screen view off")
 		m.lastKey = ""
 		return nil
 	}
@@ -4056,13 +4059,13 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg, k string) tea.Cmd {
 		m.searchCursor = len([]rune(m.searchQuery))
 	case "j", "down":
 		m.lastKey = ""
-		if len(m.queueTracks) > 0 {
+		if len(m.queueTracks) > 0 && !m.fullArtActive() {
 			m.queueMiniOffset++
 		}
 
 	case "k", "up":
 		m.lastKey = ""
-		if m.queueMiniOffset > 0 {
+		if m.queueMiniOffset > 0 && !m.fullArtActive() {
 			m.queueMiniOffset--
 		}
 
@@ -5275,7 +5278,7 @@ func (m *Model) statusLinesCached(w int) (raw, padded []string) {
 				radioHint,
 				accent.Render(":q") + muted.Render(" quit"),
 			}
-			if m.fullArt {
+			if m.fullArtActive() {
 				parts = append([]string{accent.Render("esc") + muted.Render(" exit full screen")}, parts...)
 			}
 		}
