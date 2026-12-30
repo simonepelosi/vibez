@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2] — 2026-12-30
+
+### Fixed
+- **macOS local player reset volume to 100% on track changes (#346)** — applies the player's current volume and mute state to each new CoreAudio audio queue before starting playback so saved startup volume takes effect on the first track and muting persists across tracks (thanks to `@ianswope`).
+- **Shuffle ignored in local mode on Linux and macOS (#347)** — replaced the separate Linux and macOS local player queues with the shared shuffle-aware queue used on Windows so toggling shuffle randomizes track order (thanks to `@ianswope`).
+- **TUI froze while queueing Discovery, radio, and Vibe tracks (#348)** — passes the track metadata the TUI already has directly to the player instead of passing IDs alone and triggering synchronous network lookups inside Bubble Tea's `Update` loop (thanks to `@ianswope`).
+- **Local player shuffle and repeat changes were not broadcast on Linux and macOS (#350)** — `SetShuffle` and `SetRepeat` now emit an immediate state update (carrying the live playback position on Linux) so the TUI and listeners reflect mode toggles even while stopped or paused (thanks to `@ianswope`).
+- **Tracks queued right after "play now" could be wiped (#351)** — passes the TUI's existing track metadata for catalog tracks (while keeping ID-only catalog resolution for library songs) and clones queue slices passed to async commands so subsequent queue edits are not lost or aliased (thanks to `@ianswope`).
+- **Seeking while paused did not update the position on Linux local playback (#352)** — `Seek` now broadcasts the updated playback position immediately while paused so the progress bar reflects the seek and repeated arrow-key seeks advance cumulatively (thanks to `@ianswope`).
+- **Slow track or playlist lookups could overwrite newer queue changes (#355)** — tracks queue replacements and clears with a monotonic generation counter (`player.ErrQueueChanged`) across `LoadQueue`, `SetPlaylist`, `SetQueueTracks`, `ClearQueue`/`RestoreQueue`, and `addTracks` so newer actions win over late lookups, computes MCP `play_next` insertion positions atomically via `InsertNext` after lookup, avoids redundant track lookups for MCP catalog playlists, and suppresses superseded `ErrQueueChanged` errors in the TUI (thanks to `@ianswope`).
+- **Local MP3 duration could read as `0:00` (#349)** — `readMP3Duration` now seeks back to the beginning of the file (`Seek(0, io.SeekStart)`) after probing file size so MP3 headers and Xing/VBRI/CBR durations are parsed accurately (verified by `@ianswope`).
+
+### Changed
+- **Full test coverage, isolated tests, and CI coverage & benchmark gates (#349)** — expanded unit test coverage across all Go packages and the Cloudflare Worker token broker to 100% with isolated seams (avoiding real browser launches, OS notifications, audio output, or user config mutations during tests), added CI coverage gates (`>= 99.5%` on Linux/macOS/Windows Go suites and `100%` on the Worker), and added automated before/after `benchstat` PR benchmark summaries (thanks to `@ianswope` for review).
+
 ## [2.7.1] — 2026-12-29
 
 ### Fixed
