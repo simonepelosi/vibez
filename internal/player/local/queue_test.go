@@ -281,3 +281,10 @@ func TestQueueShuffleStartAtAndRestart(t *testing.T) {
 		t.Fatalf("restart without shuffle: current = %q, want t00", q.currentID())
 	}
 }
+
+func TestZeroQueueHasNoCurrentTrack(t *testing.T) {
+	var q queue
+	if track, ok := q.current(); ok {
+		t.Fatalf("current = %+v, want none", track)
+	}
+}
