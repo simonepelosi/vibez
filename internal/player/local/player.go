@@ -316,6 +316,7 @@ func (p *Player) SetRepeat(mode int) error {
 	p.q.repeat = mode
 	p.state.RepeatMode = mode
 	p.mu.Unlock()
+	p.broadcast(p.currentState())
 	return nil
 }
 
@@ -324,6 +325,7 @@ func (p *Player) SetShuffle(on bool) error {
 	p.q.setShuffle(on)
 	p.state.ShuffleMode = on
 	p.mu.Unlock()
+	p.broadcast(p.currentState())
 	return nil
 }
 
