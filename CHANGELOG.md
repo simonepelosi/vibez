@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.1] — 2026-12-30
+
+### Fixed
+- **Repeated plays of the same song were only scrobbled once to Last.fm (#359)** — `Scrobbler.Update` now tracks `player.State.PlayID` alongside track title and artist (matching the Apple Music play activity reporter and desktop notifications), so consecutive replays and `repeat-one` loops send a fresh Now Playing update, scrobble each play that crosses the threshold independently, and no longer accumulate partial listens across separate plays while still ignoring pauses (thanks to `@ianswope`).
+
 ## [2.8.0] — 2026-12-30
 
 ### Added
