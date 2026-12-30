@@ -4679,7 +4679,8 @@ func (m *Model) playerCmd(fn func(player.Player) error) tea.Cmd {
 		if p == nil {
 			return errMsg{fmt.Errorf("no player")}
 		}
-		if err := fn(p); err != nil {
+		// A request dropped for a later one isn't a failure worth showing.
+		if err := fn(p); err != nil && !errors.Is(err, player.ErrQueueChanged) {
 			return errMsg{err}
 		}
 		return nil
