@@ -61,9 +61,34 @@ jobs:
       - name: Test
         run: go test -mod=readonly -coverprofile=coverage.out -covermode=atomic ./...
 
-      - name: Coverage summary
+      - name: Coverage check (100.0% required)
         run: |
-          go tool cover -func=coverage.out | tail -1 | awk '{print "Total coverage: " $3}' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage.out)
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          echo "Linux coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
+            echo "::error::Linux coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
+            exit 1
+          fi
+
+  test-worker:
+    name: test-worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Test worker with 100% coverage
+        run: |
+          set -euo pipefail
+          NO_COLOR=1 node --test --experimental-test-coverage worker/test/token.test.mjs | tee worker-test.txt
+          summary=$(awk -F'|' '/all files/ {gsub(/ /, "", $2); gsub(/ /, "", $3); gsub(/ /, "", $4); print $2 " " $3 " " $4}' worker-test.txt)
+          echo "Worker coverage (lines / branches / funcs): ${summary}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$summary" != "100.00 100.00 100.00" ]; then
+            echo "::error::Worker coverage check failed: got '${summary}', required '100.00 100.00 100.00'"
+            exit 1
+          fi
 
   security:
     name: security-checks
@@ -111,6 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -120,9 +147,10 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-libav
 
-      - name: Run Go benchmarks
+      - name: Run Go benchmarks (push)
+        if: github.event_name != 'pull_request'
         run: |
-          set -o pipefail
+          set -euo pipefail
           go test -mod=readonly -run='^$' -bench=. -benchmem -benchtime=50ms ./... | tee bench.txt
           {
             echo "## Go Benchmarks"
@@ -130,6 +158,54 @@ jobs:
             grep -E '^(pkg:|Benchmark|PASS|FAIL|ok)' bench.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare Go benchmarks (before vs after)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "${BASE_SHA}"
+          fi
+
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+
+          echo "=== Running benchmarks on PR head (${HEAD_SHA:0:7}) ==="
+          go test -mod=readonly -run='^$' -bench=. -benchmem -benchtime=50ms -count=6 ./... | tee bench-after.txt
+
+          echo "=== Running benchmarks on base (${BASE_SHA:0:7}) ==="
+          git worktree add --detach /tmp/bench-base "${BASE_SHA}"
+          trap 'git worktree remove --force /tmp/bench-base || true' EXIT
+          (cd /tmp/bench-base && go test -mod=readonly -run='^$' -bench=. -benchmem -benchtime=50ms -count=6 ./...) | tee bench-before.txt
+
+          "$(go env GOPATH)/bin/benchstat" before=bench-before.txt after=bench-after.txt > benchstat.txt
+
+          mkdir -p /tmp/pr-benchmark
+          printf '%s\n' "${PR_NUMBER}" > /tmp/pr-benchmark/pr-number.txt
+          {
+            echo "<!-- vibez-benchmark-summary -->"
+            echo "## Go Benchmarks (before vs after)"
+            echo ""
+            echo "Base (\`${BASE_REF}\` @ \`${BASE_SHA:0:7}\`) → PR (\`${HEAD_SHA:0:7}\`) · \`ubuntu-latest\` · \`-benchtime=50ms -count=6\`"
+            echo ""
+            echo '```text'
+            cat benchstat.txt
+            echo '```'
+          } > /tmp/pr-benchmark/comment.md
+
+          cat /tmp/pr-benchmark/comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PR benchmark comment artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-benchmark-comment
+          path: /tmp/pr-benchmark
+          retention-days: 1
 
   test-macos:
     name: build-vet-test-macos
@@ -148,11 +224,31 @@ jobs:
       - name: Vet
         run: go vet -mod=readonly ./...
 
-      - name: Test
-        run: go test -mod=readonly ./...
+      - name: Test (100.0% coverage required)
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -coverprofile=coverage-cgo.out -covermode=atomic ./...
+          uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage-cgo.out)
+          total=$(go tool cover -func=coverage-cgo.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          echo "macOS (cgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
+            echo "::error::macOS (cgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-cgo.out
+            exit 1
+          fi
 
-      - name: Test release build mode
-        run: CGO_ENABLED=0 go test -mod=readonly ./...
+      - name: Test release build mode (100.0% coverage required)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go test -mod=readonly -coverprofile=coverage-nocgo.out -covermode=atomic ./...
+          uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage-nocgo.out)
+          total=$(go tool cover -func=coverage-nocgo.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          echo "macOS (nocgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
+            echo "::error::macOS (nocgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-nocgo.out
+            exit 1
+          fi
 
   test-windows:
     name: build-vet-test-windows
@@ -179,8 +275,19 @@ jobs:
       - name: Vet
         run: go vet -mod=readonly ./...
 
-      - name: Test
-        run: go test -mod=readonly ./...
+      - name: Test (100.0% coverage required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -coverprofile=coverage.out -covermode=atomic ./...
+          uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage.out)
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          echo "Windows (nocgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
+            echo "::error::Windows (nocgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
+            exit 1
+          fi
 
       # The browserless engine on Windows is native code (a C++ CDM bridge and a
       # Media Foundation/waveOut sink), so build and test it the way the release
@@ -190,10 +297,13 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: |
+          set -euo pipefail
           gcc --version
           go build -mod=readonly ./...
           go vet -mod=readonly ./internal/player/browserless/... ./internal/player/local/... ./internal/player/smtc/... ./cmd/...
-          go test -mod=readonly -v ./internal/player/browserless/... ./internal/player/local/...
+          go test -mod=readonly -v -coverprofile=coverage-win-cgo.out -covermode=atomic ./internal/player/browserless/... ./internal/player/local/...
+          total=$(go tool cover -func=coverage-win-cgo.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          echo "Windows (cgo browserless+local) coverage: ${total}" >> "$GITHUB_STEP_SUMMARY"
           # The reader-side SMTC test skips itself where the runner cannot
           # host or read media sessions.
           go test -mod=readonly -v ./internal/player/smtc/...
