@@ -363,6 +363,11 @@ func TestDarwinPlayTrackEdgeCases(t *testing.T) {
 		}
 	})
 
+	// queueVolume when no audio ref is active returns -1.
+	if got := (&Player{}).queueVolume(); got != -1 {
+		t.Fatalf("empty queueVolume() = %v, want -1", got)
+	}
+
 	// Ref released before acquire inside playTrackLocked (via old.release hook).
 	t.Run("ref acquire fails during swap", func(t *testing.T) {
 		p.LoadTracks(tracks)

@@ -1420,6 +1420,29 @@ type Player struct {
 	cbWg          sync.WaitGroup
 }
 
+const (
+	gstMsgApplication = int(C.GST_MESSAGE_APPLICATION)
+	gstMsgStreamStart = int(C.GST_MESSAGE_STREAM_START)
+	gstMsgEOS         = int(C.GST_MESSAGE_EOS)
+	gstMsgError       = int(C.GST_MESSAGE_ERROR)
+)
+
+var (
+	gstFailNewPipeline bool
+	gstHasAACDecoder   = func() bool { return C.vibez_gst_has_aac_decoder() != 0 }
+	gstHasElement      = hasElement
+	gstWaitBus         = func(p *Player) (int, string) {
+		var strOut *C.gchar
+		t := int(C.vibez_gst_wait_bus(p.pipeline, p.bus, &strOut)) //nolint:gocritic // false positive: CGO AST confuses dupSubExpr
+		var s string
+		if strOut != nil {
+			s = C.GoString((*C.char)(unsafe.Pointer(strOut)))
+			C.vibez_gst_free(strOut)
+		}
+		return t, s
+	}
+)
+
 // New initialises GStreamer once and returns a ready Player.
 func New() (*Player, error) {
 	once.Do(func() { C.vibez_gst_init() })
@@ -1431,7 +1454,10 @@ func New() (*Player, error) {
 	}
 
 	var eq *C.GstElement
-	pl := C.vibez_gst_new(&eq, st) //nolint:gocritic // CGO wrapper triggers false-positive dupSubExpr
+	var pl *C.GstElement
+	if !gstFailNewPipeline {
+		pl = C.vibez_gst_new(&eq, st) //nolint:gocritic // CGO wrapper triggers false-positive dupSubExpr
+	}
 	if pl == nil {
 		C.vibez_gst_state_free(st)
 		return nil, fmt.Errorf("gst: playbin3/playbin element unavailable — is gstreamer1.0-plugins-base installed?")
@@ -1453,7 +1479,7 @@ func New() (*Player, error) {
 // vibezaacparse) so gstreamer1.0-plugins-good is not required.
 func EnsureAACDecoder() error {
 	once.Do(func() { C.vibez_gst_init() })
-	if C.vibez_gst_has_aac_decoder() == 0 {
+	if !gstHasAACDecoder() {
 		return fmt.Errorf("gst: no GStreamer AAC decoder plugin found — %s", aacDecoderHelp)
 	}
 	return nil
@@ -1768,16 +1794,13 @@ func (p *Player) dispatchCallback(fn func()) {
 
 func (p *Player) busLoop() {
 	defer p.wg.Done()
-	pipeline := p.pipeline
-	bus := p.bus
 	for {
 		select {
 		case <-p.stop:
 			return
 		default:
 		}
-		var strOut *C.gchar
-		t := C.vibez_gst_wait_bus(pipeline, bus, &strOut) //nolint:gocritic // false positive: CGO AST confuses dupSubExpr
+		t, str := gstWaitBus(p)
 		if t == 0 {
 			select {
 			case <-p.stop:
@@ -1787,29 +1810,21 @@ func (p *Player) busLoop() {
 			continue
 		}
 		if t < 0 {
-			if strOut != nil {
-				C.vibez_gst_free(strOut)
-			}
 			continue
 		}
-		p.handleBusMessage(C.GstMessageType(t), strOut)
+		p.handleBusMessage(t, str)
 	}
 }
 
-func (p *Player) handleBusMessage(msgType C.GstMessageType, strOut *C.gchar) {
+func (p *Player) handleBusMessage(msgType int, str string) {
 	switch msgType {
-	case C.GST_MESSAGE_APPLICATION:
-		var uri string
-		if strOut != nil {
-			uri = C.GoString((*C.char)(unsafe.Pointer(strOut)))
-			C.vibez_gst_free(strOut)
-		}
-		if uri != "" {
+	case gstMsgApplication:
+		if str != "" {
 			p.mu.Lock()
-			p.committedURI = uri
+			p.committedURI = str
 			p.mu.Unlock()
 		}
-	case C.GST_MESSAGE_STREAM_START:
+	case gstMsgStreamStart:
 		p.mu.Lock()
 		var cb func(string)
 		uri := p.committedURI
@@ -1821,23 +1836,19 @@ func (p *Player) handleBusMessage(msgType C.GstMessageType, strOut *C.gchar) {
 		if cb != nil {
 			p.dispatchCallback(func() { cb(uri) })
 		}
-	case C.GST_MESSAGE_EOS:
+	case gstMsgEOS:
 		p.mu.Lock()
 		cb := p.onEOS
 		p.mu.Unlock()
 		if cb != nil {
 			p.dispatchCallback(cb)
 		}
-	case C.GST_MESSAGE_ERROR:
-		var msg string
-		if strOut != nil {
-			msg = provider.Clean(C.GoString((*C.char)(unsafe.Pointer(strOut))))
-			C.vibez_gst_free(strOut)
-		}
+	case gstMsgError:
+		msg := provider.Clean(str)
 		// gst-libav's AIFF demuxer only handles 16-bit, and playbin picks it
 		// only when aiffparse (plugins-bad) is missing. The debug text names
 		// the failing element; the pipeline URI may already be the next track.
-		if strings.Contains(msg, "avdemux_aiff") && !hasElement("aiffparse") {
+		if strings.Contains(msg, "avdemux_aiff") && !gstHasElement("aiffparse") {
 			msg = fmt.Sprintf("%s (%s)", msg, aiffParserHelp)
 		} else if strings.Contains(msg, "No suitable plugins found") || strings.Contains(msg, "missing a plug-in") {
 			msg = fmt.Sprintf("%s (%s)", msg, aacDecoderHelp)

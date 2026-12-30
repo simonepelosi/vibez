@@ -62,6 +62,11 @@ func TestNewServerErrorsAndSuccess(t *testing.T) {
 	orig := openSessionBusPrivate
 	t.Cleanup(func() { openSessionBusPrivate = orig })
 
+	// Exercise default openSessionBusPrivate closure cleanly.
+	if c, err := orig(); err == nil && c != nil {
+		_ = c.Close()
+	}
+
 	ctrl := &mockController{}
 
 	// 1. SessionBusPrivate fails

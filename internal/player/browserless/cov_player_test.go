@@ -462,11 +462,17 @@ func TestCovPlayerControlsAndQueueOps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// SetQueueFrom / AppendQueueFrom empty ids
+	// SetQueueFrom / AppendQueueFrom / SetQueueTracks / AppendQueueTracks empty inputs
 	if err := p.SetQueueFrom(nil, provider.Container{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.AppendQueueFrom(nil, provider.Container{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetQueueTracks(nil, provider.Container{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AppendQueueTracks(nil, provider.Container{}); err != nil {
 		t.Fatal(err)
 	}
 

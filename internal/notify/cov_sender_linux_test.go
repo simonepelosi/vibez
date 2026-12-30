@@ -43,6 +43,10 @@ func TestLinuxSenderCoverage(t *testing.T) {
 	orig := connectSessionBus
 	t.Cleanup(func() { connectSessionBus = orig })
 
+	// Exercise default connectSessionBus closure without closing any shared bus.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/vibez-notify-test.sock")
+	_, _ = orig()
+
 	// Connect failure
 	connectSessionBus = func() (dbusSessionConn, error) {
 		return nil, errors.New("no bus")

@@ -120,11 +120,7 @@ func trackObjectPath(track *provider.Track) dbus.ObjectPath {
 	} else {
 		sum = sha256.Sum256([]byte(identity))
 	}
-	path := dbus.ObjectPath(fmt.Sprintf("/org/vibez/track/%s_%x", namespace, sum))
-	if !path.IsValid() {
-		panic(fmt.Sprintf("mpris: generated invalid track path %q", path))
-	}
-	return path
+	return dbus.ObjectPath(fmt.Sprintf("/org/vibez/track/%s_%x", namespace, sum))
 }
 
 // ── D-Bus method objects ──────────────────────────────────────────────────

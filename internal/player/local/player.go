@@ -59,9 +59,20 @@ func newWithEngine(engine gstEngine) *Player {
 	return p
 }
 
+type gstPlayerEngine interface {
+	gstEngine
+	OnEOS(func())
+	OnError(func(error))
+}
+
+var (
+	newGSTEngine      = func() (gstPlayerEngine, error) { return gst.New() }
+	linuxPollInterval = 500 * time.Millisecond
+)
+
 // New creates a local Player backed by a GStreamer pipeline.
 func New(_ func(string)) (*Player, error) {
-	gstPlayer, err := gst.New()
+	gstPlayer, err := newGSTEngine()
 	if err != nil {
 		return nil, fmt.Errorf("local player: %w", err)
 	}
@@ -498,7 +509,7 @@ func (p *Player) pollState() {
 		p.mu.RUnlock()
 		if playing {
 			if ticker == nil {
-				ticker = time.NewTicker(500 * time.Millisecond)
+				ticker = time.NewTicker(linuxPollInterval)
 				tickC = ticker.C
 			}
 		} else {
