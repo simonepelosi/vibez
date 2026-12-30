@@ -933,7 +933,9 @@ func (p *Player) SetShuffle(on bool) error {
 	p.mu.Lock()
 	p.q.setShuffle(on)
 	p.state.ShuffleMode = on
+	s := p.state
 	p.mu.Unlock()
+	p.broadcast(s)
 	return nil
 }
 
@@ -941,7 +943,9 @@ func (p *Player) SetRepeat(mode int) error {
 	p.mu.Lock()
 	p.q.repeat = mode
 	p.state.RepeatMode = mode
+	s := p.state
 	p.mu.Unlock()
+	p.broadcast(s)
 	return nil
 }
 

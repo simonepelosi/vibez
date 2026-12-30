@@ -243,8 +243,20 @@ func (p *Player) Previous() error {
 	return nil
 }
 
+// Seek reports the new position itself, because pollState stops while paused.
 func (p *Player) Seek(pos time.Duration) error {
+	pos = max(0, pos)
+	p.mu.Lock()
+	loaded := p.state.Track != nil && !p.ended
+	if loaded {
+		p.state.Position = pos
+	}
+	s := p.state
+	p.mu.Unlock()
 	p.gst.Seek(pos)
+	if loaded {
+		p.broadcast(s)
+	}
 	return nil
 }
 
@@ -327,6 +339,7 @@ func (p *Player) SetRepeat(mode int) error {
 	p.q.repeat = mode
 	p.state.RepeatMode = mode
 	p.mu.Unlock()
+	p.broadcast(p.currentState())
 	return nil
 }
 
@@ -335,6 +348,7 @@ func (p *Player) SetShuffle(on bool) error {
 	p.q.setShuffle(on)
 	p.state.ShuffleMode = on
 	p.mu.Unlock()
+	p.broadcast(p.currentState())
 	return nil
 }
 
