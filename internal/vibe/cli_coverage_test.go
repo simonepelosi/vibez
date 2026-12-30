@@ -210,6 +210,8 @@ func TestCLI_PrepareInvocationAndHelpersEdgeCases(t *testing.T) {
 }
 
 func TestCLIPlanner_Plan_AllErrorAndFallbackBranches(t *testing.T) {
+	origGoBin, _ := exec.LookPath("go")
+
 	// 1. Empty agent name.
 	if _, err := (&CLIPlanner{}).Plan(context.Background(), PlanRequest{Prompt: "chill"}); err == nil {
 		t.Fatal("expected error for empty CLI agent")
@@ -276,7 +278,7 @@ func main() {
 		if err := os.WriteFile(srcFile, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", fakeLLM, srcFile) //nolint:gosec // test helper build
+		buildCmd := exec.CommandContext(context.Background(), origGoBin, "build", "-o", fakeLLM, srcFile) //nolint:gosec // test helper build
 		if out, err := buildCmd.CombinedOutput(); err != nil {
 			t.Fatalf("build fake llm.exe: %v\n%s", err, out)
 		}

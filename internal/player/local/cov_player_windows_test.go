@@ -176,9 +176,17 @@ func TestPlayerWindowsFullCoverage(t *testing.T) {
 	p.state.Loading = false
 	p.mu.Unlock()
 	p.advanceAfterEnd(gen)
-	st = <-sub
-	if st.Error == "" {
-		t.Fatal("expected error broadcast from advanceAfterEnd")
+	gotAdvanceErr := false
+	deadline := time.After(2 * time.Second)
+	for !gotAdvanceErr {
+		select {
+		case st = <-sub:
+			if st.Error != "" {
+				gotAdvanceErr = true
+			}
+		case <-deadline:
+			t.Fatal("expected error broadcast from advanceAfterEnd")
+		}
 	}
 	delete(eng.fail, "load")
 
