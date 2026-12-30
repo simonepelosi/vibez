@@ -5,8 +5,6 @@ package local
 import (
 	"slices"
 	"testing"
-
-	"github.com/simone-vibes/vibez/internal/provider"
 )
 
 // The TUI edits its own copy of the queue and sends the same indices, so a
@@ -17,10 +15,8 @@ func TestMoveInQueue_LandsAtDestination(t *testing.T) {
 	for from := range ids {
 		for to := range ids {
 			for playing := range ids {
-				p := &Player{idx: playing}
-				for _, id := range ids {
-					p.queue = append(p.queue, provider.Track{ID: id})
-				}
+				p := &Player{q: queueOf(ids...)}
+				p.q.cur = playing
 				want := slices.Delete(slices.Clone(ids), from, from+1)
 				want = slices.Insert(want, to, ids[from])
 
@@ -34,8 +30,8 @@ func TestMoveInQueue_LandsAtDestination(t *testing.T) {
 				if !slices.Equal(got, want) {
 					t.Errorf("move %d to %d: queue = %v, want %v", from, to, got, want)
 				}
-				if got[p.idx] != ids[playing] {
-					t.Errorf("move %d to %d: playing = %s, want %s", from, to, got[p.idx], ids[playing])
+				if got[p.q.cur] != ids[playing] {
+					t.Errorf("move %d to %d: playing = %s, want %s", from, to, got[p.q.cur], ids[playing])
 				}
 			}
 		}

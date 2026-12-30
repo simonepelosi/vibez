@@ -1,4 +1,4 @@
-//go:build windows
+//go:build linux || windows || (darwin && cgo)
 
 package local
 
@@ -248,5 +248,43 @@ func TestQueueShuffleRepeatAllReshufflesEachPass(t *testing.T) {
 		if !slices.Equal(sorted, ids) {
 			t.Fatalf("a repeat-all pass played %v, want every entry once", pass)
 		}
+	}
+}
+
+// Starting mid-queue under shuffle still plays the entries before it, and a
+// finished pass restarts as a new one.
+func TestQueueShuffleStartAtAndRestart(t *testing.T) {
+	ids := numberedIDs(10)
+	q := queueOf(ids...)
+	q.setShuffle(true)
+	q.startAt(6)
+	if q.currentID() != "t06" {
+		t.Fatalf("current = %q, want t06", q.currentID())
+	}
+	pass := append([]string{"t06"}, playOut(t, &q)...)
+	if got := slices.Sorted(slices.Values(pass)); !slices.Equal(got, ids) {
+		t.Fatalf("pass from t06 played %v, want every entry once", pass)
+	}
+
+	q.restart()
+	if q.currentID() == pass[len(pass)-1] {
+		t.Fatalf("restarted on %q, the track that just played", q.currentID())
+	}
+	pass = append([]string{q.currentID()}, playOut(t, &q)...)
+	if got := slices.Sorted(slices.Values(pass)); !slices.Equal(got, ids) {
+		t.Fatalf("restarted pass played %v, want every entry once", pass)
+	}
+
+	q.setShuffle(false)
+	q.restart()
+	if q.currentID() != "t00" {
+		t.Fatalf("restart without shuffle: current = %q, want t00", q.currentID())
+	}
+}
+
+func TestZeroQueueHasNoCurrentTrack(t *testing.T) {
+	var q queue
+	if track, ok := q.current(); ok {
+		t.Fatalf("current = %+v, want none", track)
 	}
 }
