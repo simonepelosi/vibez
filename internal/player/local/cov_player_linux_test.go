@@ -101,10 +101,7 @@ func TestLinuxPlayerFullMethodCoverage(t *testing.T) {
 		fg.onEOS()
 	}
 
-	// Next() with negative idx resets idx to 0.
-	p.mu.Lock()
-	p.idx = -1
-	p.mu.Unlock()
+	// Next advances to second track.
 	_ = p.Next()
 
 	// Play starts from queue when nothing loaded; Play resumes when loaded.
@@ -122,8 +119,9 @@ func TestLinuxPlayerFullMethodCoverage(t *testing.T) {
 		t.Fatalf("SetAudioBitrate(256) = %v", err)
 	}
 
-	// SetShuffle & SetEqualizer
+	// SetShuffle (on and off so non-shuffle Previous wrap is also exercised) & SetEqualizer
 	_ = p.SetShuffle(true)
+	_ = p.SetShuffle(false)
 	_ = p.SetEqualizer([]player.EQBand{{Frequency: 60, Gain: 2}})
 
 	// SetQueue & SetPlaylist out-of-range fallback
@@ -161,15 +159,18 @@ func TestLinuxPlayerFullMethodCoverage(t *testing.T) {
 	_ = p.MoveInQueue(2, 0)
 	_ = p.MoveInQueue(0, 2)
 
-	// RemoveFromQueue before idx
+	// RemoveFromQueue before cur, then remove current with successor (then Play with Track==nil & !ended).
 	_ = p.SetPlaylist("", 1)
 	_ = p.RemoveFromQueue(0)
+	_ = p.RemoveFromQueue(0)
+	_ = p.Play()
+	_ = p.SetQueue([]string{tracks[0].ID, tracks[1].ID})
 
 	// Previous when queue is emptied between RLock and Lock
 	fg.posHook = func() {
 		fg.posHook = nil
 		p.mu.Lock()
-		p.queue = nil
+		p.q.clear()
 		p.mu.Unlock()
 	}
 	_ = p.Previous()

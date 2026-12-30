@@ -121,12 +121,18 @@ func TestDarwinPlaybackControlsAndQueueOperations(t *testing.T) {
 		t.Fatalf("SetAudioBitrate(HighKbps) = %v, want ErrAudioBitrateSavedPreferenceOnly", err)
 	}
 
-	// Shuffle mode.
+	// Shuffle mode (toggle on and back off so subsequent deterministic order checks stay non-shuffled).
 	if err := p.SetShuffle(true); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := p.GetState(); !st.ShuffleMode {
 		t.Fatal("expected ShuffleMode = true")
+	}
+	if err := p.SetShuffle(false); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := p.GetState(); st.ShuffleMode {
+		t.Fatal("expected ShuffleMode = false")
 	}
 
 	// Volume muted.
@@ -150,10 +156,7 @@ func TestDarwinPlaybackControlsAndQueueOperations(t *testing.T) {
 		t.Fatalf("QueueIndex() after LoadTracks = %d, want 0", got)
 	}
 
-	// Play when audio == nil starts from queue; test out-of-range idx reset too.
-	p.mu.Lock()
-	p.idx = -1
-	p.mu.Unlock()
+	// Play when audio == nil starts from queue.
 	if err := p.Play(); err != nil {
 		t.Fatal(err)
 	}
@@ -225,18 +228,21 @@ func TestDarwinPlaybackControlsAndQueueOperations(t *testing.T) {
 		t.Fatalf("Previous() decrement gave idx=%d, want 1", got)
 	}
 
-	// RemoveFromQueue with idx < p.idx decrements p.idx.
+	// RemoveFromQueue with idx < cur decrements cur; removing current with successor keeps playing index valid.
 	if err := p.RemoveFromQueue(0); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.QueueIndex(); got != 0 {
 		t.Fatalf("QueueIndex() after removing index before current = %d, want 0", got)
 	}
+	if err := p.RemoveFromQueue(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.QueueIndex(); got != 0 {
+		t.Fatalf("QueueIndex() after removing current with successor = %d, want 0", got)
+	}
 
-	// Next with out-of-range idx resets to 0.
-	p.mu.Lock()
-	p.idx = 99
-	p.mu.Unlock()
+	// Next with RepeatModeOne replays the current track.
 	if err := p.SetRepeat(player.RepeatModeOne); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +250,7 @@ func TestDarwinPlaybackControlsAndQueueOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := p.QueueIndex(); got != 0 {
-		t.Fatalf("Next() with out-of-range idx + RepeatModeOne gave %d, want 0", got)
+		t.Fatalf("Next() with RepeatModeOne gave %d, want 0", got)
 	}
 
 	// Next with RepeatModeOff at end of queue marks ended.
