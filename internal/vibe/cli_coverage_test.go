@@ -17,8 +17,11 @@ func TestCLI_LookPathExtraDirsAndExecutableChecks(t *testing.T) {
 		t.Fatal("expected error for unsupported CLI agent")
 	}
 
-	// extraCLIBinDirs when HOME is empty.
+	// extraCLIBinDirs when user home env vars are empty.
 	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("HOMEDRIVE", "")
+	t.Setenv("HOMEPATH", "")
 	if dirs := extraCLIBinDirs(); dirs != nil {
 		t.Errorf("extraCLIBinDirs(HOME='') = %v, want nil", dirs)
 	}
@@ -48,12 +51,16 @@ func TestCLI_LookPathExtraDirsAndExecutableChecks(t *testing.T) {
 
 	// LookPathCLI: found via PATH.
 	binDir := t.TempDir()
-	ompBin := filepath.Join(binDir, "omp")
+	ompName := "omp"
+	if runtime.GOOS == "windows" {
+		ompName = "omp.cmd"
+	}
+	ompBin := filepath.Join(binDir, ompName)
 	if err := os.WriteFile(ompBin, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir)
-	runtimeGOOS = "darwin"
+	runtimeGOOS = runtime.GOOS
 	got, err := LookPathCLI("oh-my-pi")
 	if err != nil || got != ompBin {
 		t.Fatalf("LookPathCLI(PATH) = (%q, %v), want %q", got, err, ompBin)
@@ -63,17 +70,21 @@ func TestCLI_LookPathExtraDirsAndExecutableChecks(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	localBin := filepath.Join(fakeHome, ".local", "bin")
 	if err := os.MkdirAll(localBin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	claudeUnix := filepath.Join(localBin, "claude")
-	if err := os.WriteFile(claudeUnix, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
-		t.Fatal(err)
-	}
-	gotUnix, err := LookPathCLI("claude")
-	if err != nil || gotUnix != claudeUnix {
-		t.Fatalf("LookPathCLI(unix extra) = (%q, %v), want %q", gotUnix, err, claudeUnix)
+	if runtime.GOOS != "windows" {
+		claudeUnix := filepath.Join(localBin, "claude")
+		if err := os.WriteFile(claudeUnix, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
+			t.Fatal(err)
+		}
+		runtimeGOOS = "darwin"
+		gotUnix, err := LookPathCLI("claude")
+		if err != nil || gotUnix != claudeUnix {
+			t.Fatalf("LookPathCLI(unix extra) = (%q, %v), want %q", gotUnix, err, claudeUnix)
+		}
 	}
 
 	llmWin := filepath.Join(localBin, "llm.exe")

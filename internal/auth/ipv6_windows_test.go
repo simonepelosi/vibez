@@ -10,6 +10,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func testIPv6UnavailableErr() error {
+	return windows.WSAEAFNOSUPPORT
+}
+
 func TestIsIPv6UnavailableWindows(t *testing.T) {
 	for _, err := range []error{
 		windows.WSAEAFNOSUPPORT,

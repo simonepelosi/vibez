@@ -1703,10 +1703,11 @@ func TestCanReplace_ReadOnlyDir(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("bin"), 0o755); err != nil { //nolint:gosec // test fixture
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o555); err != nil { //nolint:gosec // test read-only dir
-		t.Fatal(err)
+	origCreateTemp := createTempFile
+	createTempFile = func(string, string) (stagedFile, error) {
+		return nil, os.ErrPermission
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) //nolint:gosec // restore dir permissions for cleanup
+	t.Cleanup(func() { createTempFile = origCreateTemp })
 
 	if canReplace(exe) {
 		t.Error("canReplace should return false when parent directory is not writable")
@@ -1757,18 +1758,20 @@ func TestInstallBinary_ErrorsAndWindowsPath(t *testing.T) {
 }
 
 func TestSharingViolationRetryAndReplaceErrors(t *testing.T) {
-	if isSharingViolation(winSharingViolation) {
-		t.Error("non-windows should not report sharing violation")
-	}
-
 	origGOOS := currentGOOS
 	origSleep := sleepFn
-	currentGOOS = "windows"
-	sleepFn = func(time.Duration) {}
 	t.Cleanup(func() {
 		currentGOOS = origGOOS
 		sleepFn = origSleep
 	})
+
+	currentGOOS = "linux"
+	if isSharingViolation(winSharingViolation) {
+		t.Error("non-windows should not report sharing violation")
+	}
+
+	currentGOOS = "windows"
+	sleepFn = func(time.Duration) {}
 
 	if isSharingViolation(nil) {
 		t.Error("nil error should not be sharing violation")

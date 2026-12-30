@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,11 @@ func TestLookPathACP_AllBranches(t *testing.T) {
 
 	// Found via PATH (and maps "gemini-acp" -> "gemini").
 	binDir := t.TempDir()
-	fakeGemini := filepath.Join(binDir, "gemini")
+	geminiName := "gemini"
+	if runtime.GOOS == "windows" {
+		geminiName = "gemini.cmd"
+	}
+	fakeGemini := filepath.Join(binDir, geminiName)
 	if err := os.WriteFile(fakeGemini, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
 		t.Fatal(err)
 	}
@@ -37,27 +42,29 @@ func TestLookPathACP_AllBranches(t *testing.T) {
 		t.Fatalf("LookPathACP(PATH) = (%q, %v), want %q", got, err, fakeGemini)
 	}
 
-	// Not in PATH, found in user extraCLIBinDirs on Unix.
+	// Not in PATH, found in user extraCLIBinDirs.
 	emptyDir := t.TempDir()
 	fakeHome := t.TempDir()
 	t.Setenv("PATH", emptyDir)
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	localBinDir := filepath.Join(fakeHome, ".local", "bin")
 	if err := os.MkdirAll(localBinDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	unixBin := filepath.Join(localBinDir, "opencode")
-	if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
-		t.Fatal(err)
-	}
-
 	origGOOS := runtimeGOOS
 	t.Cleanup(func() { runtimeGOOS = origGOOS })
-	runtimeGOOS = "darwin"
-	gotUnix, err := LookPathACP("opencode")
-	if err != nil || gotUnix != unixBin {
-		t.Fatalf("LookPathACP(unix extra dir) = (%q, %v), want %q", gotUnix, err, unixBin)
+	if runtime.GOOS != "windows" {
+		unixBin := filepath.Join(localBinDir, "opencode")
+		if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
+			t.Fatal(err)
+		}
+		runtimeGOOS = "darwin"
+		gotUnix, err := LookPathACP("opencode")
+		if err != nil || gotUnix != unixBin {
+			t.Fatalf("LookPathACP(unix extra dir) = (%q, %v), want %q", gotUnix, err, unixBin)
+		}
 	}
 
 	// Windows branch via runtimeGOOS seam (.cmd extension).
@@ -543,14 +550,20 @@ func TestACPPromptPoolAndPlanner_AllEdgeCases(t *testing.T) {
 	}
 
 	// BinaryPath == "": LookPathACP error, then success.
+	emptyHome := t.TempDir()
 	t.Setenv("PATH", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
 	if _, err := (&ACPPlanner{Agent: "opencode", Pool: recPool}).Plan(context.Background(), PlanRequest{Prompt: "chill"}); err == nil {
 		t.Error("expected LookPathACP error when opencode not on PATH")
 	}
 
 	binDir := t.TempDir()
-	copiedBin := filepath.Join(binDir, "opencode")
+	opencodeName := "opencode"
+	if runtime.GOOS == "windows" {
+		opencodeName = "opencode.exe"
+	}
+	copiedBin := filepath.Join(binDir, opencodeName)
 	rawBin, err := os.ReadFile(fakeBin) //nolint:gosec // test binary built in t.TempDir
 	if err != nil {
 		t.Fatal(err)

@@ -180,6 +180,11 @@ func TestNotADirectoryErrors(t *testing.T) {
 	if err := Save(notDir, q); err == nil || !strings.Contains(err.Error(), "creating sessions dir") {
 		t.Errorf("Save(notDir) = %v, want creating sessions dir error", err)
 	}
+
+	origReadDir := osReadDir
+	osReadDir = func(string) ([]os.DirEntry, error) { return nil, errors.New("not a directory") }
+	t.Cleanup(func() { osReadDir = origReadDir })
+
 	if _, err := Load(notDir); err == nil || !strings.Contains(err.Error(), "reading saved sessions") {
 		t.Errorf("Load(notDir) = %v, want reading saved sessions error", err)
 	}

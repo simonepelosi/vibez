@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -321,7 +320,7 @@ func TestMusicKitCoverageExtras(t *testing.T) {
 	// IPv6 unavailable falls back to IPv4-only listener
 	listenTCP = func(ctx context.Context, network, addr string) (net.Listener, error) {
 		if strings.HasPrefix(addr, "[::1]") {
-			return nil, syscall.EAFNOSUPPORT
+			return nil, testIPv6UnavailableErr()
 		}
 		return origListen(ctx, network, addr)
 	}
@@ -334,7 +333,7 @@ func TestMusicKitCoverageExtras(t *testing.T) {
 	// Serve error -> errCh -> auth flow error (non-cancelled) AND cancelled
 	listenTCP = func(_ context.Context, _, addr string) (net.Listener, error) {
 		if strings.HasPrefix(addr, "[::1]") {
-			return nil, syscall.EAFNOSUPPORT
+			return nil, testIPv6UnavailableErr()
 		}
 		return &stubListener{addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}, acceptErr: errors.New("accept boom")}, nil
 	}

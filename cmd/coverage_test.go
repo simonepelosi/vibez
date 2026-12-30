@@ -102,7 +102,9 @@ func TestVersionAndPlatformHelpers(t *testing.T) {
 	if lbl := browserlessBackendLabel(256); !strings.Contains(lbl, "256 kbps") {
 		t.Fatalf("browserlessBackendLabel = %q", lbl)
 	}
-	setupBrowserlessPlatform(nil, nil)
+	p := &browserless.Player{}
+	setupBrowserlessPlatform(p, func(string) {})
+	_ = p.Close()
 }
 
 func TestAuthCommandsCoverage(t *testing.T) {

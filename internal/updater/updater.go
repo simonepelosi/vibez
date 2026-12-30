@@ -685,7 +685,7 @@ func canReplace(exe string) bool {
 	if err != nil || info.Mode().Perm()&0o200 == 0 {
 		return false
 	}
-	probe, err := os.CreateTemp(filepath.Dir(exe), filepath.Base(exe)+".probe-*")
+	probe, err := createTempFile(filepath.Dir(exe), filepath.Base(exe)+".probe-*")
 	if err != nil {
 		return false
 	}
