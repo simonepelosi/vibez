@@ -1443,9 +1443,13 @@ var (
 	}
 )
 
+func initGST() {
+	once.Do(func() { C.vibez_gst_init() })
+}
+
 // New initialises GStreamer once and returns a ready Player.
 func New() (*Player, error) {
-	once.Do(func() { C.vibez_gst_init() })
+	initGST()
 	st := C.vibez_gst_state_new()
 	p := &Player{
 		st:   st,
@@ -1478,7 +1482,7 @@ func New() (*Player, error) {
 // handling and ADTS frame parsing have embedded fallbacks (vibezhttpsrc and
 // vibezaacparse) so gstreamer1.0-plugins-good is not required.
 func EnsureAACDecoder() error {
-	once.Do(func() { C.vibez_gst_init() })
+	initGST()
 	if !gstHasAACDecoder() {
 		return fmt.Errorf("gst: no GStreamer AAC decoder plugin found — %s", aacDecoderHelp)
 	}
@@ -1486,14 +1490,14 @@ func EnsureAACDecoder() error {
 }
 
 func setElementRank(name string, rank int) {
-	once.Do(func() { C.vibez_gst_init() })
+	initGST()
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
 	C.vibez_gst_set_element_rank(cs, C.int(rank))
 }
 
 func getElementRank(name string) int {
-	once.Do(func() { C.vibez_gst_init() })
+	initGST()
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
 	return int(C.vibez_gst_get_element_rank(cs))
@@ -1512,7 +1516,7 @@ func runEmbeddedEQFlatResetPeak() int {
 }
 
 func hasElement(name string) bool {
-	once.Do(func() { C.vibez_gst_init() })
+	initGST()
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
 	return C.vibez_gst_has_element(cs) != 0
@@ -1548,15 +1552,15 @@ func isAllowedPlayURI(raw string) bool {
 		if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") {
 			return false
 		}
+		wantHost := host
 		if port := u.Port(); port != "" {
 			n, perr := strconv.Atoi(port)
 			if perr != nil || n < 1 || n > 65535 {
 				return false
 			}
-			if u.Host != host+":"+port {
-				return false
-			}
-		} else if u.Host != host {
+			wantHost = host + ":" + port
+		}
+		if u.Host != wantHost {
 			return false
 		}
 		return uriIsLoopbackHTTP(raw)

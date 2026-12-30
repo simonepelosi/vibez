@@ -4,6 +4,7 @@ package tui
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -31,4 +32,19 @@ func TestCovMemStatsLinux(t *testing.T) {
 	}
 	_ = readVmRSS(os.Getpid())
 	_ = collectMemStats()
+
+	// Empty proc files hit the trailing return 0 in readSmapsRollup and readVmRSS.
+	emptyPath := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(emptyPath, []byte("OtherKey: 1 kB\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origOpen := openProcFile
+	t.Cleanup(func() { openProcFile = origOpen })
+	openProcFile = func(string) (*os.File, error) { return os.Open(emptyPath) } //nolint:gosec // test temp file
+	if got := readSmapsRollup(1); got != 0 {
+		t.Fatalf("readSmapsRollup(empty) = %d, want 0", got)
+	}
+	if got := readVmRSS(1); got != 0 {
+		t.Fatalf("readVmRSS(empty) = %d, want 0", got)
+	}
 }

@@ -22,8 +22,10 @@ func readPSS(pid int) int64 {
 	return readVmRSS(pid)
 }
 
+var openProcFile = os.Open
+
 func readSmapsRollup(pid int) int64 {
-	f, err := os.Open(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	f, err := openProcFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
 	if err != nil {
 		return 0
 	}
@@ -44,7 +46,7 @@ func readSmapsRollup(pid int) int64 {
 }
 
 func readVmRSS(pid int) int64 {
-	f, err := os.Open(fmt.Sprintf("/proc/%d/status", pid))
+	f, err := openProcFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
 		return 0
 	}

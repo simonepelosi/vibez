@@ -3,6 +3,7 @@
 package vibe
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"testing"
@@ -17,7 +18,7 @@ func TestACPProcWindowsHelper(t *testing.T) {
 }
 
 func TestACPProcWindows(t *testing.T) {
-	cmd := exec.Command("cmd.exe", "/c", "echo", "ok")
+	cmd := exec.CommandContext(context.Background(), "cmd.exe", "/c", "echo", "ok")
 	configureSubprocessGroup(cmd)
 	configureSubprocessCancel(cmd)
 	if cmd.Cancel == nil {
@@ -32,7 +33,7 @@ func TestACPProcWindows(t *testing.T) {
 
 	// Non-nil running process: cover Cancel() and killACPCommand() killing a live process.
 	t.Setenv("VIBEZ_ACP_WIN_HELPER", "1")
-	c1 := exec.Command(os.Args[0], "-test.run=^TestACPProcWindowsHelper$") //nolint:gosec // test helper
+	c1 := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestACPProcWindowsHelper$") //nolint:gosec // test helper
 	configureSubprocessCancel(c1)
 	if err := c1.Start(); err != nil {
 		t.Fatalf("start helper 1: %v", err)
@@ -42,7 +43,7 @@ func TestACPProcWindows(t *testing.T) {
 	}
 	_ = c1.Wait()
 
-	c2 := exec.Command(os.Args[0], "-test.run=^TestACPProcWindowsHelper$") //nolint:gosec // test helper
+	c2 := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestACPProcWindowsHelper$") //nolint:gosec // test helper
 	if err := c2.Start(); err != nil {
 		t.Fatalf("start helper 2: %v", err)
 	}

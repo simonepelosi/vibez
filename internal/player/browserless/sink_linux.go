@@ -4,9 +4,14 @@ package browserless
 
 import "github.com/simone-vibes/vibez/internal/player/gst"
 
+var (
+	ensureLinuxAACDecoder = gst.EnsureAACDecoder
+	newLinuxGST           = gst.New
+)
+
 func newAudioSink() (audioSink, error) {
-	if err := gst.EnsureAACDecoder(); err != nil {
+	if err := ensureLinuxAACDecoder(); err != nil {
 		return nil, err
 	}
-	return gst.New()
+	return newLinuxGST()
 }

@@ -59,12 +59,12 @@ func TestDiscordIPCWindowsEdgeBranches(t *testing.T) {
 		t.Fatal("expected InvalidHandle error")
 	}
 
-	// Default security/PID error paths with a bogus handle.
-	if _, err := origOwner(windows.InvalidHandle); err == nil {
-		t.Fatal("expected GetSecurityInfo error on InvalidHandle")
+	// Default security/PID error paths with a NULL handle (InvalidHandle == -1 is GetCurrentProcess()).
+	if _, err := origOwner(0); err == nil {
+		t.Fatal("expected GetSecurityInfo error on zero handle")
 	}
-	if _, err := origPID(windows.InvalidHandle); err == nil {
-		t.Fatal("expected GetNamedPipeServerProcessId error on InvalidHandle")
+	if _, err := origPID(0); err == nil {
+		t.Fatal("expected GetNamedPipeServerProcessId error on zero handle")
 	}
 
 	// Current token user error.

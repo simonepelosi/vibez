@@ -8,14 +8,14 @@ import (
 )
 
 func validatePlatformOwnershipAndPerms(path string, fileInfo os.FileInfo) error {
-	f, err := os.Open(path) //nolint:gosec // G304: path validated via IsSafeAbsPath
+	f, err := winOpenCDM(path) //nolint:gosec // G304: path validated via IsSafeAbsPath
 	if err != nil {
 		return fmt.Errorf("opening Widevine CDM path %q: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	actual, err := f.Stat()
-	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(fileInfo, actual) {
+	if err != nil || !actual.Mode().IsRegular() || !winSameCDMFile(fileInfo, actual) {
 		return fmt.Errorf("widevine CDM file identity changed for %q", path)
 	}
 	return nil
