@@ -442,6 +442,11 @@ func sanitizeCachedFormat(path, cachedFmt string) string {
 	}
 }
 
+var (
+	scanGOOS     = runtime.GOOS
+	scanFilePerm = func(info fs.FileInfo) fs.FileMode { return info.Mode().Perm() }
+)
+
 func scanCachePath(dir string) string {
 	cacheRoot, err := osUserCacheDir()
 	if err != nil || cacheRoot == "" || !filepath.IsAbs(cacheRoot) {
@@ -449,7 +454,7 @@ func scanCachePath(dir string) string {
 	}
 	if info, err := os.Lstat(cacheRoot); err == nil {
 		// Reject a world-writable cache root unless it is a sticky shared base like /tmp.
-		if runtime.GOOS != "windows" && info.Mode().Perm()&0o002 != 0 && info.Mode()&fs.ModeSticky == 0 {
+		if scanGOOS != "windows" && scanFilePerm(info)&0o002 != 0 && info.Mode()&fs.ModeSticky == 0 {
 			return ""
 		}
 	}
@@ -477,7 +482,7 @@ func isSafeCacheNode(path string, wantDir bool) bool {
 	} else if !info.Mode().IsRegular() {
 		return false
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o002 != 0 {
+	if scanGOOS != "windows" && scanFilePerm(info)&0o002 != 0 {
 		return false
 	}
 	return true
@@ -492,7 +497,7 @@ func loadScanCache(path, expectedDir string) map[string]cachedTrackEntry {
 		return nil
 	}
 	defer func() { _ = f.Close() }()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o002 != 0) {
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || (scanGOOS != "windows" && scanFilePerm(fi)&0o002 != 0) {
 		return nil
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxScanCacheBytes+1))

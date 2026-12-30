@@ -154,11 +154,11 @@ func LookPathCLI(agent string) (string, error) {
 		cand := filepath.Join(dir, canon)
 		if runtimeGOOS == "windows" {
 			for _, ext := range []string{".exe", ".cmd", ".bat"} {
-				if isExecutableFile(cand + ext) {
+				if isExecutableFileFn(cand + ext) {
 					return cand + ext, nil
 				}
 			}
-		} else if isExecutableFile(cand) {
+		} else if isExecutableFileFn(cand) {
 			return cand, nil
 		}
 	}
@@ -178,6 +178,11 @@ func extraCLIBinDirs() []string {
 		filepath.Join(home, ".cargo", "bin"),
 	}
 }
+
+var (
+	isExecutableFileFn = isExecutableFile
+	readCodexAuthFile  = os.ReadFile
+)
 
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)
@@ -623,7 +628,7 @@ func prepareIsolatedCodexHomeWithConfig(tmpDir string, configTOML []byte) (strin
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > maxCodexAuthBytes {
 			continue
 		}
-		raw, err := os.ReadFile(src) //nolint:gosec // G304,G703: validated regular file from user codex home
+		raw, err := readCodexAuthFile(src) //nolint:gosec // G304,G703: validated regular file from user codex home
 		if err != nil {
 			continue
 		}

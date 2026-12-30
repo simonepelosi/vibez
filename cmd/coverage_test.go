@@ -532,9 +532,7 @@ func TestRootAndExecuteCoverage(t *testing.T) {
 	musicDir = t.TempDir()
 	saveConfigFn = func(*config.Config, string) error { return errors.New("save err") }
 	mcpIPC = true
-	if runtime.GOOS != "windows" {
-		mcpSocket = filepath.Join(t.TempDir(), "d.sock")
-	}
+	mcpSocket = testIPCEndpoint(t, "demo")
 	desktopNotifications = true
 	newTeaProgram = func(tea.Model, ...tea.ProgramOption) teaProgram {
 		return &fakeTeaProgram{}
@@ -598,9 +596,7 @@ func TestRootAndExecuteCoverage(t *testing.T) {
 	noDiscord = false
 	desktopNotifications = true
 	mcpIPC = true
-	if runtime.GOOS != "windows" {
-		mcpSocket = filepath.Join(t.TempDir(), "l.sock")
-	}
+	mcpSocket = testIPCEndpoint(t, "local")
 	if err := runTUI(rootCmd, nil); err != nil {
 		t.Fatalf("local runTUI success err: %v", err)
 	}
@@ -610,8 +606,8 @@ func TestRootAndExecuteCoverage(t *testing.T) {
 	local = false
 	demo = true
 	musicDir = ""
-	if runtime.GOOS != "windows" {
-		sockPath := filepath.Join(t.TempDir(), "cb.sock")
+	{
+		sockPath := testIPCEndpoint(t, "cb1")
 		mcpSocket = sockPath
 		mcpIPC = true
 		var gotSync bool
@@ -642,7 +638,7 @@ func TestRootAndExecuteCoverage(t *testing.T) {
 		local = true
 		musicDir = validDir
 		gotSync = false
-		sockPath2 := filepath.Join(t.TempDir(), "cb2.sock")
+		sockPath2 := testIPCEndpoint(t, "cb2")
 		mcpSocket = sockPath2
 		newTeaProgram = func(tea.Model, ...tea.ProgramOption) teaProgram {
 			fp := &fakeTeaProgram{}
@@ -700,6 +696,14 @@ func TestRootAndExecuteCoverage(t *testing.T) {
 	if err := runTUI(rootCmd, nil); err != nil {
 		t.Fatalf("browserless dispatch err: %v", err)
 	}
+}
+
+func testIPCEndpoint(t *testing.T, name string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\vibez-cmd-test-%d-%s-%d`, os.Getpid(), name, time.Now().UnixNano())
+	}
+	return filepath.Join(t.TempDir(), name+".sock")
 }
 
 func sendTestIPCPlay(ctx context.Context, sock string) error {

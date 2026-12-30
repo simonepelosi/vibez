@@ -54,18 +54,24 @@ func TestLookPathACP_AllBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	origGOOS := runtimeGOOS
-	t.Cleanup(func() { runtimeGOOS = origGOOS })
-	if runtime.GOOS != "windows" {
-		unixBin := filepath.Join(localBinDir, "opencode")
-		if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
-			t.Fatal(err)
-		}
-		runtimeGOOS = "darwin"
-		gotUnix, err := LookPathACP("opencode")
-		if err != nil || gotUnix != unixBin {
-			t.Fatalf("LookPathACP(unix extra dir) = (%q, %v), want %q", gotUnix, err, unixBin)
-		}
+	origExec := isExecutableFileFn
+	t.Cleanup(func() {
+		runtimeGOOS = origGOOS
+		isExecutableFileFn = origExec
+	})
+	unixBin := filepath.Join(localBinDir, "opencode")
+	if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
+		t.Fatal(err)
 	}
+	runtimeGOOS = "darwin"
+	if runtime.GOOS == "windows" {
+		isExecutableFileFn = func(p string) bool { _, err := os.Stat(p); return err == nil }
+	}
+	gotUnix, err := LookPathACP("opencode")
+	if err != nil || gotUnix != unixBin {
+		t.Fatalf("LookPathACP(unix extra dir) = (%q, %v), want %q", gotUnix, err, unixBin)
+	}
+	isExecutableFileFn = origExec
 
 	// Windows branch via runtimeGOOS seam (.cmd extension).
 	winBin := filepath.Join(localBinDir, "codex-acp.cmd")

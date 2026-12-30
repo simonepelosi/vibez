@@ -1745,15 +1745,22 @@ func TestInstallBinary_ErrorsAndWindowsPath(t *testing.T) {
 		})
 	}
 
-	// Windows installBinary path uses replaceRunningExe.
+	// Windows installBinary path uses replaceRunningExe; non-Windows path uses rename.
 	origGOOS := currentGOOS
-	currentGOOS = "windows"
 	t.Cleanup(func() { currentGOOS = origGOOS })
+	currentGOOS = "windows"
 	if err := installBinary(exe, []byte("win-new")); err != nil {
 		t.Fatalf("windows installBinary failed: %v", err)
 	}
 	if got := readFile(t, exe); got != "win-new" {
 		t.Errorf("exe = %q, want win-new", got)
+	}
+	currentGOOS = "linux"
+	if err := installBinary(exe, []byte("unix-new")); err != nil {
+		t.Fatalf("unix installBinary failed: %v", err)
+	}
+	if got := readFile(t, exe); got != "unix-new" {
+		t.Errorf("exe = %q, want unix-new", got)
 	}
 }
 

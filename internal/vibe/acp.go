@@ -88,11 +88,11 @@ func LookPathACP(agent string) (string, error) {
 		cand := filepath.Join(dir, canon)
 		if runtimeGOOS == "windows" {
 			for _, ext := range []string{".exe", ".cmd", ".bat"} {
-				if isExecutableFile(cand + ext) {
+				if isExecutableFileFn(cand + ext) {
 					return cand + ext, nil
 				}
 			}
-		} else if isExecutableFile(cand) {
+		} else if isExecutableFileFn(cand) {
 			return cand, nil
 		}
 	}

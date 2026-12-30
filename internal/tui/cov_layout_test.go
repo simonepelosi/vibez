@@ -1,9 +1,9 @@
 package tui
 
 import (
+	"errors"
 	"image"
 	"image/color"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,12 +61,10 @@ func TestCovCellAspectMemStatsAndSavedQueue(t *testing.T) {
 	}
 	_ = cmd()
 
-	// 4. removeSavedQueue error branch: create a regular file at SessionsDir() so ReadDir returns ENOTDIR
-	sessDir := cfg.SessionsDir()
-	_ = os.RemoveAll(sessDir)
-	if err := os.WriteFile(sessDir, []byte("not-a-dir"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 4. removeSavedQueue error branch (portable across Unix and Windows via removeSavedSession seam).
+	origRemove := removeSavedSession
+	t.Cleanup(func() { removeSavedSession = origRemove })
+	removeSavedSession = func(string) error { return errors.New("remove failed") }
 	mRest.removeSavedQueue()
 }
 

@@ -23,6 +23,14 @@ func TestQueueEdgeCasesCoverage(t *testing.T) {
 	}
 	q.clear()
 
+	// Shuffled reset rebuilds shuffled order directly.
+	q.setShuffle(true)
+	q.reset([]provider.Track{{ID: "r1"}, {ID: "r2"}, {ID: "r3"}})
+	if len(q.order) != 3 || q.cur != 0 {
+		t.Fatalf("shuffled reset = (len=%d, cur=%d), want (3, 0)", len(q.order), q.cur)
+	}
+	q.clear()
+
 	// Adding to an empty shuffled queue hits orderPos() == -1 and auto-starts.
 	q.setShuffle(true)
 	q.add([]provider.Track{{ID: "a"}, {ID: "b"}, {ID: "c"}}, false)
@@ -63,6 +71,14 @@ func TestQueueEdgeCasesCoverage(t *testing.T) {
 
 	// Non-shuffled removal of an entry after cur hits the !wasCurrent branch without shifting cur.
 	q2 := queueOf("a", "b", "c")
+	q2.cur = 0
+	if !q2.move(0, 2) || q2.cur != 2 {
+		t.Fatalf("move cur from 0 to 2: cur=%d, want 2", q2.cur)
+	}
+	q2.cur = 1
+	if !q2.move(2, 0) || q2.cur != 2 {
+		t.Fatalf("move 2 before cur=1: cur=%d, want 2", q2.cur)
+	}
 	q2.cur = 0
 	if wasCurrent, succeeded, ok := q2.remove(2); wasCurrent || succeeded || !ok || q2.cur != 0 {
 		t.Fatalf("remove after cur = (%v, %v, %v, cur=%d), want (false, false, true, 0)", wasCurrent, succeeded, ok, q2.cur)

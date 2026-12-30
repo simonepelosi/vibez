@@ -25,9 +25,10 @@ func browserlessBackendLabel(audioBitrateKbps int) string {
 
 func setupBrowserlessPlatform(p *browserless.Player, _ func(string)) {
 	if srv, mprisErr := newMPRISServer(p); mprisErr == nil {
+		updates := p.Subscribe()
 		go func() {
 			defer func() { _ = srv.Close() }()
-			for st := range p.Subscribe() {
+			for st := range updates {
 				srv.Update(st)
 			}
 		}()

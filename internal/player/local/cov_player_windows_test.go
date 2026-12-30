@@ -120,6 +120,12 @@ func TestPlayerWindowsFullCoverage(t *testing.T) {
 	if err := p.Previous(); !errors.Is(err, errEmptyQueue) {
 		t.Fatalf("Previous empty = %v, want errEmptyQueue", err)
 	}
+	p.cmdMu.Lock()
+	err = p.loadCurrent(true, nil)
+	p.cmdMu.Unlock()
+	if !errors.Is(err, errEmptyQueue) {
+		t.Fatalf("loadCurrent empty = %v, want errEmptyQueue", err)
+	}
 
 	// Error events (with Track != nil and Track == nil) and ignored events.
 	p.LoadTracks(tracks)

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -228,17 +227,22 @@ func TestScanCachePath_IsSafeCacheNode_LoadAndSaveErrors(t *testing.T) {
 		t.Fatalf("scanCachePath(relative) = %q, want empty", got)
 	}
 
-	// World-writable non-sticky cache root.
-	if runtime.GOOS != "windows" {
-		wwDir := t.TempDir()
-		if err := os.Chmod(wwDir, 0o777); err != nil { //nolint:gosec // G302: security test fixture
-			t.Fatal(err)
-		}
-		osUserCacheDir = func() (string, error) { return wwDir, nil }
-		if got := scanCachePath("/music"); got != "" {
-			t.Fatalf("scanCachePath(world-writable) = %q, want empty", got)
-		}
+	// World-writable non-sticky cache root (works on Windows via scanGOOS/scanFilePerm seams).
+	origScanGOOS := scanGOOS
+	origScanPerm := scanFilePerm
+	t.Cleanup(func() {
+		scanGOOS = origScanGOOS
+		scanFilePerm = origScanPerm
+	})
+	wwDir := t.TempDir()
+	scanGOOS = "linux"
+	scanFilePerm = func(fs.FileInfo) fs.FileMode { return 0o777 }
+	osUserCacheDir = func() (string, error) { return wwDir, nil }
+	if got := scanCachePath("/music"); got != "" {
+		t.Fatalf("scanCachePath(world-writable) = %q, want empty", got)
 	}
+	scanGOOS = origScanGOOS
+	scanFilePerm = origScanPerm
 	osUserCacheDir = origUserCacheDir
 
 	// isSafeCacheNode edge cases.
@@ -265,23 +269,24 @@ func TestScanCachePath_IsSafeCacheNode_LoadAndSaveErrors(t *testing.T) {
 	if got := loadScanCache(regFile, dir); got != nil {
 		t.Fatalf("loadScanCache(open fail) = %v, want nil", got)
 	}
-	// 2. TOCTOU chmod to world-writable between open and f.Stat in loadScanCache.
-	if runtime.GOOS != "windows" {
-		toctouFile := filepath.Join(dir, "toctou.json")
-		if err := os.WriteFile(toctouFile, []byte(`{"version":1}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		osOpen = func(name string) (*os.File, error) {
-			f, err := origOpen(name)
-			if err == nil {
-				_ = os.Chmod(name, 0o666) //nolint:gosec // G302: TOCTOU test
-			}
-			return f, err
-		}
-		if got := loadScanCache(toctouFile, dir); got != nil {
-			t.Fatalf("loadScanCache(TOCTOU world-writable) = %v, want nil", got)
-		}
+	// 2. TOCTOU flip to world-writable between isSafeCacheNode and f.Stat in loadScanCache.
+	toctouFile := filepath.Join(dir, "toctou.json")
+	if err := os.WriteFile(toctouFile, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	osOpen = func(name string) (*os.File, error) {
+		f, err := origOpen(name)
+		if err == nil {
+			scanGOOS = "linux"
+			scanFilePerm = func(fs.FileInfo) fs.FileMode { return 0o666 }
+		}
+		return f, err
+	}
+	if got := loadScanCache(toctouFile, dir); got != nil {
+		t.Fatalf("loadScanCache(TOCTOU world-writable) = %v, want nil", got)
+	}
+	scanGOOS = origScanGOOS
+	scanFilePerm = origScanPerm
 	osOpen = origOpen
 
 	// 3. Empty file (len(b) == 0).
@@ -310,15 +315,30 @@ func TestScanCachePath_IsSafeCacheNode_LoadAndSaveErrors(t *testing.T) {
 	saveScanCache(filepath.Join(regFile, "sub", "cache.json"), dir, nil)
 
 	// 3. Unsafe parent directory (world-writable).
-	if runtime.GOOS != "windows" {
-		unsafeParent := filepath.Join(dir, "ww-parent")
-		if err := os.Mkdir(unsafeParent, 0o700); err != nil {
-			t.Fatal(err)
+	unsafeParent := filepath.Join(dir, "ww-parent")
+	if err := os.Mkdir(unsafeParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scanGOOS = "linux"
+	scanFilePerm = func(fs.FileInfo) fs.FileMode { return 0o777 }
+	saveScanCache(filepath.Join(unsafeParent, "cache.json"), dir, nil)
+	scanGOOS = origScanGOOS
+	scanFilePerm = origScanPerm
+
+	// Exercise AIFF readFileInfo branch and trackFromFile open error on all platforms (including Windows).
+	aiffPath := filepath.Join(dir, "short.aiff")
+	if err := os.WriteFile(aiffPath, []byte("FORM"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if af, err := os.Open(aiffPath); err == nil { //nolint:gosec // test temp file
+		_, fmtBadge := readFileInfo(af, aiffPath)
+		_ = af.Close()
+		if fmtBadge != "AIFF" {
+			t.Fatalf("readFileInfo(.aiff) badge = %q, want AIFF", fmtBadge)
 		}
-		if err := os.Chmod(unsafeParent, 0o777); err != nil { //nolint:gosec // G302: security test
-			t.Fatal(err)
-		}
-		saveScanCache(filepath.Join(unsafeParent, "cache.json"), dir, nil)
+	}
+	if _, err := trackFromFile(filepath.Join(dir, "missing.mp3")); err == nil {
+		t.Fatal("expected trackFromFile error for missing file")
 	}
 
 	validOut := filepath.Join(dir, "sub", "cache.json")

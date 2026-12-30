@@ -67,6 +67,14 @@ func TestTransportWindowsEdgeBranches(t *testing.T) {
 	}
 	winListenPipe = origListen
 
+	// Start listenLocal error & dialLocal DialPipeContext error on nonexistent pipe.
+	if _, err := Start("/not-a-pipe", &Handler{Player: &stubPlayer{}}, nil); err == nil {
+		t.Fatal("expected Start listenLocal error")
+	}
+	if _, err := dialLocal(context.Background(), `\\.\pipe\vibez-nonexistent-test-pipe-999999`); err == nil {
+		t.Fatal("expected dialLocal error on nonexistent pipe")
+	}
+
 	// dialLocal verify error closes conn.
 	c1, c2 := net.Pipe()
 	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })

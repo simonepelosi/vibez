@@ -75,17 +75,21 @@ func TestCLI_LookPathExtraDirsAndExecutableChecks(t *testing.T) {
 	if err := os.MkdirAll(localBin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" {
-		claudeUnix := filepath.Join(localBin, "claude")
-		if err := os.WriteFile(claudeUnix, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
-			t.Fatal(err)
-		}
-		runtimeGOOS = "darwin"
-		gotUnix, err := LookPathCLI("claude")
-		if err != nil || gotUnix != claudeUnix {
-			t.Fatalf("LookPathCLI(unix extra) = (%q, %v), want %q", gotUnix, err, claudeUnix)
-		}
+	origExec := isExecutableFileFn
+	t.Cleanup(func() { isExecutableFileFn = origExec })
+	claudeUnix := filepath.Join(localBin, "claude")
+	if err := os.WriteFile(claudeUnix, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test stub
+		t.Fatal(err)
 	}
+	runtimeGOOS = "darwin"
+	if runtime.GOOS == "windows" {
+		isExecutableFileFn = func(p string) bool { _, err := os.Stat(p); return err == nil }
+	}
+	gotUnix, err := LookPathCLI("claude")
+	if err != nil || gotUnix != claudeUnix {
+		t.Fatalf("LookPathCLI(unix extra) = (%q, %v), want %q", gotUnix, err, claudeUnix)
+	}
+	isExecutableFileFn = origExec
 
 	llmWin := filepath.Join(localBin, "llm.exe")
 	if err := os.WriteFile(llmWin, []byte("MZ"), 0o600); err != nil {
@@ -164,22 +168,29 @@ func TestCLI_PrepareInvocationAndHelpersEdgeCases(t *testing.T) {
 		t.Errorf("prepareIsolatedCodexHomeWithConfig(config dir) = %v", err)
 	}
 
-	// 2. Source auth.json unreadable (0o000) -> continues gracefully.
-	if runtime.GOOS != "windows" {
-		srcCodex := t.TempDir()
-		unreadableAuth := filepath.Join(srcCodex, "auth.json")
-		if err := os.WriteFile(unreadableAuth, []byte(`{"k":"v"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(unreadableAuth, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(unreadableAuth, 0o600) })
-		t.Setenv("CODEX_HOME", srcCodex)
-		t.Setenv("HOME", t.TempDir())
-		if _, err := prepareIsolatedCodexHomeWithConfig(t.TempDir(), nil); err != nil {
-			t.Errorf("prepareIsolatedCodexHomeWithConfig(unreadable auth) unexpected err: %v", err)
-		}
+	// 2. Source auth.json unreadable -> continues gracefully (portable via readCodexAuthFile seam).
+	srcCodex := t.TempDir()
+	unreadableAuth := filepath.Join(srcCodex, "auth.json")
+	if err := os.WriteFile(unreadableAuth, []byte(`{"k":"v"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origReadCodex := readCodexAuthFile
+	t.Cleanup(func() { readCodexAuthFile = origReadCodex })
+	readCodexAuthFile = func(string) ([]byte, error) { return nil, errors.New("permission denied") }
+	t.Setenv("CODEX_HOME", srcCodex)
+	t.Setenv("HOME", t.TempDir())
+	if _, err := prepareIsolatedCodexHomeWithConfig(t.TempDir(), nil); err != nil {
+		t.Errorf("prepareIsolatedCodexHomeWithConfig(unreadable auth) unexpected err: %v", err)
+	}
+	readCodexAuthFile = origReadCodex
+
+	// limitedBuffer truncation and SanitizePlan non-idle default action.
+	lb := &limitedBuffer{max: 4}
+	if n, err := lb.Write([]byte("123456")); err != nil || n != 6 || lb.String() != "1234" {
+		t.Fatalf("limitedBuffer truncated write = (%d, %v, %q)", n, err, lb.String())
+	}
+	if got := SanitizePlan(&VibePlan{Action: "unknown"}, false); got.Action != ActionQueueAppend {
+		t.Fatalf("SanitizePlan(unknown, !idle).Action = %q, want %q", got.Action, ActionQueueAppend)
 	}
 
 	// 3. Destination auth.json is a pre-existing directory -> WriteFile fails.
@@ -229,14 +240,36 @@ func TestCLIPlanner_Plan_AllErrorAndFallbackBranches(t *testing.T) {
 		t.Fatalf("Plan(omp.cmd) = %v, want unsafe character error", err)
 	}
 
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell stub tests run on unix")
-	}
-
-	// Multi-mode fake CLI script.
+	// Multi-mode fake CLI script (POSIX shell on Unix, batch script on Windows).
 	binDir := t.TempDir()
-	fakeLLM := filepath.Join(binDir, "llm")
-	script := `#!/bin/sh
+	var fakeLLM string
+	if runtime.GOOS == "windows" {
+		fakeLLM = filepath.Join(binDir, "llm.cmd")
+		winScript := "@echo off\r\n" +
+			"if \"%VIBE_FAKE_CLI_MODE%\"==\"stderr_json\" (\r\n" +
+			"  echo {\"action\":\"play_now\",\"explanation\":\"from stderr\",\"mood\":\"chill\",\"energy\":0.3,\"ordered\":false,\"seed_tracks\":[],\"search_queries\":[\"ambient\"]} 1>&2\r\n" +
+			"  echo {\"usage\":{\"input_tokens\":70,\"output_tokens\":30}} 1>&2\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n" +
+			"if \"%VIBE_FAKE_CLI_MODE%\"==\"bad_json_fail\" (\r\n" +
+			"  echo not-json\r\n" +
+			"  exit /b 1\r\n" +
+			")\r\n" +
+			"if \"%VIBE_FAKE_CLI_MODE%\"==\"bad_json_ok\" (\r\n" +
+			"  echo not-json\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n" +
+			"if \"%VIBE_FAKE_CLI_MODE%\"==\"empty_plan\" (\r\n" +
+			"  echo {}\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n" +
+			"echo {\"action\":\"play_now\",\"explanation\":\"ok\",\"mood\":\"chill\",\"energy\":0.3,\"ordered\":false,\"seed_tracks\":[],\"search_queries\":[\"lofi\"]}\r\n"
+		if err := os.WriteFile(fakeLLM, []byte(winScript), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		fakeLLM = filepath.Join(binDir, "llm")
+		script := `#!/bin/sh
 case "$VIBE_FAKE_CLI_MODE" in
   stderr_json)
     echo '{"action":"play_now","explanation":"from stderr","mood":"chill","energy":0.3,"ordered":false,"seed_tracks":[],"search_queries":["ambient"]}' >&2
@@ -257,8 +290,9 @@ case "$VIBE_FAKE_CLI_MODE" in
     ;;
 esac
 `
-	if err := os.WriteFile(fakeLLM, []byte(script), 0o700); err != nil { //nolint:gosec // test stub
-		t.Fatal(err)
+		if err := os.WriteFile(fakeLLM, []byte(script), 0o700); err != nil { //nolint:gosec // test stub
+			t.Fatal(err)
+		}
 	}
 
 	// 6. Lazy LookPathCLI success + stderr JSON fallback + exact token usage from stderr.
@@ -270,6 +304,16 @@ esac
 	}
 	if plan.Usage.Estimated || plan.Usage.TotalTokens != 100 {
 		t.Errorf("Plan(stderr_json).Usage = %+v, want exact 100 tokens", plan.Usage)
+	}
+
+	// 6b. Valid stdout JSON without usage block falls back to EstimateTokenUsage.
+	t.Setenv("VIBE_FAKE_CLI_MODE", "ok_no_usage")
+	planEst, err := (&CLIPlanner{Agent: "llm", BinaryPath: fakeLLM, Timeout: 5 * time.Second}).Plan(context.Background(), PlanRequest{Prompt: "chill", PlayerIdle: true})
+	if err != nil {
+		t.Fatalf("Plan(ok_no_usage): %v", err)
+	}
+	if !planEst.Usage.Estimated || planEst.Usage.TotalTokens == 0 {
+		t.Errorf("Plan(ok_no_usage).Usage = %+v, want estimated tokens", planEst.Usage)
 	}
 
 	// 7. bad_json_fail, bad_json_ok, empty_plan.

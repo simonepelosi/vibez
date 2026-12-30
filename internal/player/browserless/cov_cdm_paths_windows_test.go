@@ -46,4 +46,15 @@ func TestCovCDMPathsWindows(t *testing.T) {
 	}
 	t.Setenv("USERPROFILE", "")
 	_ = DefaultCDMPath()
+
+	// Exercise findCDM skipping invalid candidates (cdm_finder.go:164).
+	origCand := cdmCandidatePaths
+	t.Cleanup(func() { cdmCandidatePaths = origCand })
+	t.Setenv("VIBEZ_CDM_PATH", "")
+	cdmCandidatePaths = func() []string {
+		return []string{filepath.Join(root, "does-not-exist.dll")}
+	}
+	if p, _ := findCDM(nil); p != "" {
+		t.Fatalf("findCDM(missing) = %q, want empty", p)
+	}
 }
