@@ -1741,7 +1741,16 @@ func (p *Player) SetQueueFrom(ids []string, c provider.Container) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	tracks := p.resolveTracksForIDs(ctx, ids)
+	return p.SetQueueTracks(p.resolveTracksForIDs(ctx, ids), c)
+}
+
+// SetQueueTracks is SetQueueFrom for tracks whose details the caller already
+// has. It makes no network request, so it is safe to call from the UI loop.
+func (p *Player) SetQueueTracks(tracks []provider.Track, c provider.Container) error {
+	if len(tracks) == 0 {
+		return nil
+	}
+	tracks = slices.Clone(tracks)
 	for i := range tracks {
 		tracks[i].Container = c
 	}
@@ -1805,7 +1814,17 @@ func (p *Player) AppendQueueFrom(ids []string, c provider.Container) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	tracks := p.resolveTracksForIDs(ctx, ids)
+	return p.AppendQueueTracks(p.resolveTracksForIDs(ctx, ids), c)
+}
+
+// AppendQueueTracks is AppendQueueFrom for tracks whose details the caller
+// already has. It makes no network request, so it is safe to call from the UI
+// loop.
+func (p *Player) AppendQueueTracks(tracks []provider.Track, c provider.Container) error {
+	if len(tracks) == 0 {
+		return nil
+	}
+	tracks = slices.Clone(tracks)
 	for i := range tracks {
 		tracks[i].Container = c
 	}
@@ -1815,13 +1834,13 @@ func (p *Player) AppendQueueFrom(ids []string, c provider.Container) error {
 	wasEnded := p.ended && !p.state.Playing && !p.state.Loading
 	firstNewIdx := len(p.queue)
 	p.queue = append(p.queue, tracks...)
-	if wasEnded && len(tracks) > 0 {
+	if wasEnded {
 		p.idx = firstNewIdx
 		p.ended = false
 	}
 	p.mu.Unlock()
 
-	if (wasEmpty || wasEnded) && len(tracks) > 0 {
+	if wasEmpty || wasEnded {
 		p.playTrack(tracks[0])
 	} else {
 		p.scheduleNextPrefetch()
