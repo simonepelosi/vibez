@@ -1,0 +1,66 @@
+name: PR Benchmark Comment
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  comment:
+    name: post-benchmark-comment
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download benchmark comment artifact and post PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bench-comment
+          if ! gh run download "$RUN_ID" --repo "$REPO" --name pr-benchmark-comment --dir /tmp/bench-comment; then
+            echo "No pr-benchmark-comment artifact found for run $RUN_ID; skipping."
+            exit 0
+          fi
+
+          pr_num=$(tr -d '[:space:]' < /tmp/bench-comment/pr-number.txt)
+          if [[ ! "$pr_num" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number in artifact"
+            exit 1
+          fi
+
+          if [ ! -s /tmp/bench-comment/comment.md ]; then
+            echo "::error::Empty benchmark comment in artifact"
+            exit 1
+          fi
+
+          # Verify the PR head SHA still matches the workflow run head SHA so an
+          # untrusted fork PR cannot spoof an unrelated PR number and stale runs
+          # do not overwrite newer results.
+          actual_sha=$(gh api "/repos/${REPO}/pulls/${pr_num}" --jq '.head.sha')
+          if [ "$actual_sha" != "$WORKFLOW_HEAD_SHA" ]; then
+            echo "::warning::PR #${pr_num} head SHA (${actual_sha}) does not match workflow SHA (${WORKFLOW_HEAD_SHA}); skipping comment."
+            exit 0
+          fi
+
+          marker="<!-- vibez-benchmark-summary -->"
+          existing_id=$(gh api --paginate "/repos/${REPO}/issues/${pr_num}/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"${marker}\"))) | .id" | head -n 1)
+
+          payload=$(jq -Rs '{body: .}' < /tmp/bench-comment/comment.md)
+          if [ -n "$existing_id" ]; then
+            printf '%s' "$payload" | gh api --method PATCH "/repos/${REPO}/issues/comments/${existing_id}" --input - >/dev/null
+            echo "Updated benchmark comment ${existing_id} on PR #${pr_num}."
+          else
+            printf '%s' "$payload" | gh api --method POST "/repos/${REPO}/issues/${pr_num}/comments" --input - >/dev/null
+            echo "Created benchmark comment on PR #${pr_num}."
+          fi

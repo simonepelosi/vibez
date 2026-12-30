@@ -29,9 +29,6 @@ const (
 	ratingBatchConcurrency = 5
 	// maxResponseBody bounds how much of any API response is read.
 	maxResponseBody = 32 << 20
-	// maxPaginatedItems caps slice pre-allocation and total items collected from
-	// paginated endpoints so an untrusted meta.total or runaway cursor cannot OOM.
-	maxPaginatedItems = 100_000
 	// maxPaginationPages caps sequential "next" cursor hops so a looping cursor terminates.
 	maxPaginationPages = 1000
 	// Retry settings for HTTP 429 and transient 502/503/504 responses.
@@ -42,6 +39,16 @@ const (
 	// defaultArtworkSize matches internal/tui/art.MaxDecodedArtworkDim (256) so
 	// Apple's CDN delivers 256x256 covers directly without client-side downsampling.
 	defaultArtworkSize = 256
+)
+
+// Package-level vars overridden in tests to exercise pagination caps and
+// defensive error paths without altering production behavior.
+var (
+	// maxPaginatedItems caps slice pre-allocation and total items collected from
+	// paginated endpoints so an untrusted meta.total or runaway cursor cannot OOM.
+	maxPaginatedItems = 100_000
+	parseURL          = url.Parse
+	jsonMarshal       = json.Marshal
 )
 
 // resolveURL turns an endpoint into the URL to request. A relative endpoint
@@ -315,6 +322,10 @@ func (a *AppleProvider) storefront(ctx context.Context) (string, error) {
 
 	a.sfMu.Lock()
 	defer a.sfMu.Unlock()
+	return a.storefrontLocked(ctx)
+}
+
+func (a *AppleProvider) storefrontLocked(ctx context.Context) (string, error) {
 	if a.sf != "" {
 		return a.sf, nil
 	}
@@ -475,9 +486,7 @@ func (a *AppleProvider) do(req *http.Request, dst any) error {
 		if attempt > 0 {
 			curReq = req.Clone(req.Context())
 			if req.Body != nil {
-				if req.GetBody == nil {
-					break
-				}
+				// req.GetBody != nil is guaranteed by the retry condition below.
 				rc, err := req.GetBody()
 				if err != nil {
 					break
@@ -1181,7 +1190,7 @@ func (a *AppleProvider) fetchSongsPaginated(ctx context.Context, baseEndpoint st
 				return
 			}
 
-			u, err := url.Parse(baseEndpoint)
+			u, err := parseURL(baseEndpoint)
 			if err != nil {
 				select {
 				case errChan <- err:
@@ -1443,7 +1452,7 @@ func (a *AppleProvider) fetchPlaylistsPaginated(ctx context.Context, baseEndpoin
 				return
 			}
 
-			u, err := url.Parse(baseEndpoint)
+			u, err := parseURL(baseEndpoint)
 			if err != nil {
 				select {
 				case errChan <- err:
@@ -1904,7 +1913,7 @@ func (a *AppleProvider) CreatePlaylist(ctx context.Context, name string, trackID
 		}
 	}
 
-	raw, err := json.Marshal(body)
+	raw, err := jsonMarshal(body)
 	if err != nil {
 		return provider.Playlist{}, fmt.Errorf("CreatePlaylist: marshal: %w", err)
 	}
@@ -1943,7 +1952,7 @@ func (a *AppleProvider) AddToPlaylist(ctx context.Context, playlistID, trackID s
 		typ = "library-songs"
 	}
 	body := addPlaylistTracksBody{Data: []createPlaylistTrackRef{{ID: trackID, Type: typ}}}
-	raw, err := json.Marshal(body)
+	raw, err := jsonMarshal(body)
 	if err != nil {
 		return fmt.Errorf("AddToPlaylist: marshal: %w", err)
 	}
@@ -2253,7 +2262,7 @@ func (a *AppleProvider) SetSongRating(ctx context.Context, catalogID string, rat
 		Type:       "ratings",
 		Attributes: ratingAttributes{Value: int(rating)},
 	}
-	raw, err := json.Marshal(body)
+	raw, err := jsonMarshal(body)
 	if err != nil {
 		return fmt.Errorf("SetSongRating: marshal: %w", err)
 	}

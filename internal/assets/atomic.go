@@ -5,11 +5,22 @@ import (
 	"path/filepath"
 )
 
+type atomicTempFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Close() error
+}
+
+var createTempFile = func(dir, pattern string) (atomicTempFile, error) {
+	return os.CreateTemp(dir, pattern)
+}
+
 // writeAtomicFile writes data to dst via a temporary file in dst's directory
 // and an atomic rename so pre-existing symlinks at dst are never followed.
 func writeAtomicFile(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	tmp, err := createTempFile(dir, "."+filepath.Base(dst)+".*.tmp")
 	if err != nil {
 		return err
 	}

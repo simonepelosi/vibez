@@ -2,9 +2,11 @@ package playactivity
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -364,5 +366,92 @@ func TestContainerIsFixedWhenTheSongStarts(t *testing.T) {
 	end := g.next()
 	if num(t, end, "container-type") != 3 {
 		t.Errorf("end container-type = %v, want album (3)", end["container-type"])
+	}
+}
+
+type errRoundTripper struct{ err error }
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
+}
+
+func TestEdgeCasesAndErrorPaths(t *testing.T) {
+	// Not playing and not loading with nil cur returns early.
+	r := &Reporter{queue: make(chan event, 1)}
+	r.Update(player.State{Track: track("1001"), Playing: false, Loading: false})
+	if len(r.queue) != 0 {
+		t.Fatalf("expected no event, got %d", len(r.queue))
+	}
+
+	// Empty track ID returns "" from reportID.
+	r.Update(player.State{Track: &provider.Track{ID: ""}, Playing: true})
+	if len(r.queue) != 0 {
+		t.Fatalf("expected no event for empty ID, got %d", len(r.queue))
+	}
+
+	// Duration backfilled when initially 0.
+	r2 := &Reporter{queue: make(chan event, 4)}
+	r2.Update(player.State{Track: &provider.Track{ID: "t1", Duration: 0}, Playing: true})
+	r2.Update(player.State{Track: &provider.Track{ID: "t1", Duration: 180 * time.Second}, Playing: true})
+	if r2.cur.track.Duration != 180*time.Second {
+		t.Fatalf("duration = %v, want 180s", r2.cur.track.Duration)
+	}
+
+	// Queue full drops event and logs.
+	var droppedLog string
+	rFull := &Reporter{
+		queue: make(chan event, 1),
+		logFn: func(msg string) { droppedLog = msg },
+	}
+	rFull.enqueue(event{typ: eventPlayStart})
+	rFull.enqueue(event{typ: eventPlayEnd})
+	if !strings.Contains(droppedLog, "queue full") {
+		t.Fatalf("droppedLog = %q, want queue full", droppedLog)
+	}
+
+	// buildIDs without CatalogID and without "i." prefix.
+	ids := buildIDs(provider.Track{ID: "9999"})
+	if ids["subscription-adam-id"] != "9999" {
+		t.Fatalf("buildIDs = %v", ids)
+	}
+
+	// containerType unknown kind and repeatMode One.
+	if got := containerType(provider.Container{Kind: "artist", ID: "123"}); got != containerUnknown {
+		t.Fatalf("containerType(artist) = %d, want %d", got, containerUnknown)
+	}
+	if got := repeatMode(player.RepeatModeOne); got != repeatOne {
+		t.Fatalf("repeatMode(One) = %d, want %d", got, repeatOne)
+	}
+
+	// send error paths: marshal error, bad URL, transport error.
+	origMarshal := jsonMarshal
+	t.Cleanup(func() { jsonMarshal = origMarshal })
+	jsonMarshal = func(any) ([]byte, error) { return nil, errors.New("marshal boom") }
+	rErr := &Reporter{
+		creds:  func() (string, string, string) { return "dev", "user", "us" },
+		client: &http.Client{Transport: errRoundTripper{err: errors.New("net boom")}},
+		url:    "https://example.test/play",
+	}
+	if err := rErr.send(event{typ: eventPlayStart}); err == nil || !strings.Contains(err.Error(), "marshal boom") {
+		t.Fatalf("send(marshal err) = %v", err)
+	}
+	jsonMarshal = origMarshal
+
+	rErr.url = "://bad-url"
+	if err := rErr.send(event{typ: eventPlayStart}); err == nil {
+		t.Fatal("send(bad url) = nil, want error")
+	}
+
+	rErr.url = "https://example.test/play"
+	if err := rErr.send(event{typ: eventPlayStart}); err == nil || !strings.Contains(err.Error(), "net boom") {
+		t.Fatalf("send(transport err) = %v", err)
+	}
+
+	// newPersistentID fallback when rand.Read fails.
+	origRand := randRead
+	t.Cleanup(func() { randRead = origRand })
+	randRead = func([]byte) (int, error) { return 0, errors.New("entropy boom") }
+	if id := newPersistentID(); id == "" {
+		t.Fatal("newPersistentID fallback returned empty string")
 	}
 }

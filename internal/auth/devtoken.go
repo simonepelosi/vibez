@@ -60,9 +60,17 @@ const (
 )
 
 var (
-	retryBackoff   = 300 * time.Millisecond //nolint:gochecknoglobals // modified in tests
-	brokerLogsMu   sync.Mutex               //nolint:gochecknoglobals
-	lastBrokerLogs []string                 //nolint:gochecknoglobals
+	retryBackoff              = 300 * time.Millisecond //nolint:gochecknoglobals // modified in tests
+	brokerLogsMu              sync.Mutex               //nolint:gochecknoglobals
+	lastBrokerLogs            []string                 //nolint:gochecknoglobals
+	httpNewRequestWithContext = http.NewRequestWithContext
+	osUserCacheDir            = os.UserCacheDir
+	readAllCache              = io.ReadAll
+	jsonMarshal               = json.Marshal
+	osCreateTemp              = os.CreateTemp
+	fileChmod                 = (*os.File).Chmod
+	fileWrite                 = (*os.File).Write
+	fileClose                 = (*os.File).Close
 	// brokerHTTPClient is shared across broker requests so retries and refreshes
 	// reuse connections without following redirects (which must never carry clientKey).
 	brokerHTTPClient = &http.Client{
@@ -332,7 +340,7 @@ func fetchTokenWithTimeout(endpoint, key string, now time.Time, timeout time.Dur
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	req, err := httpNewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return cachedToken{}, err
 	}
@@ -379,7 +387,7 @@ func isLoopback(host string) bool {
 // cachePath is where the fetched token is kept between runs, or "" when the
 // platform has no user cache directory.
 func cachePath() string {
-	d, err := os.UserCacheDir()
+	d, err := osUserCacheDir()
 	if err != nil || d == "" {
 		return ""
 	}
@@ -416,7 +424,7 @@ func readCache(path string) (cachedToken, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return c, errors.New("invalid cache file")
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxTokenResponse))
+	b, err := readAllCache(io.LimitReader(f, maxTokenResponse))
 	if err != nil {
 		return c, err
 	}
@@ -431,26 +439,26 @@ func writeCache(path string, c cachedToken) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.Marshal(c)
+	b, err := jsonMarshal(c)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, "devtoken-*.tmp")
+	f, err := osCreateTemp(dir, "devtoken-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer func() { _ = os.Remove(tmp) }()
 
-	if err := f.Chmod(0o600); err != nil {
+	if err := fileChmod(f, 0o600); err != nil {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
+	if _, err := fileWrite(f, b); err != nil {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := fileClose(f); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

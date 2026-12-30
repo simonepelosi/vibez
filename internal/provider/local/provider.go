@@ -78,6 +78,8 @@ func canonicalMusicDir(dir string) string {
 	return cleaned
 }
 
+var osOpen = os.Open
+
 func openRegularAudioFile(path string) (*os.File, error) {
 	linfo, err := os.Lstat(path)
 	if err != nil {
@@ -86,7 +88,7 @@ func openRegularAudioFile(path string) (*os.File, error) {
 	if !linfo.Mode().IsRegular() {
 		return nil, errors.New("skipping non-regular file")
 	}
-	f, err := os.Open(path) //nolint:gosec // path is a verified regular file under music dir
+	f, err := osOpen(path) //nolint:gosec // path is a verified regular file under music dir
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +267,11 @@ const (
 	maxTagReadBytes    = 32 << 20 // 32 MiB total bytes read while parsing tags
 	maxTagBlockBytes   = 32 << 20 // 32 MiB cap for a single FLAC metadata block
 	maxTagPictureBytes = 16 << 20 // 16 MiB cap for embedded FLAC picture payload
+)
+
+var (
+	maxOGGPacketBytes       int64 = maxTagBlockBytes
+	maxVorbisPicBase64Bytes       = int64(base64.StdEncoding.EncodedLen(maxTagBlockBytes))
 )
 
 type boundedReadSeeker struct {
@@ -447,7 +454,7 @@ func validateOGGTagsBounds(rs io.ReadSeeker, fileSize int64) error {
 		var pos int
 		for _, s := range segTable {
 			n := int(s)
-			if int64(pktBuf.Len()+n) > maxTagBlockBytes {
+			if int64(pktBuf.Len()+n) > maxOGGPacketBytes {
 				return errors.New("ogg comment packet exceeds memory bounds")
 			}
 			pktBuf.Write(segData[pos : pos+n])
@@ -525,7 +532,7 @@ func validateVorbisCommentBounds(r io.Reader, rem int64) error {
 			}
 			continue
 		}
-		if restLen > int64(base64.StdEncoding.EncodedLen(maxTagBlockBytes)) {
+		if restLen > maxVorbisPicBase64Bytes {
 			return errors.New("vorbis picture base64 exceeds memory bounds")
 		}
 		b64 := make([]byte, restLen)

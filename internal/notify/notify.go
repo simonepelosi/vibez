@@ -118,12 +118,7 @@ func (s *Service) run() {
 	)
 	stopTimer := func() {
 		if timer != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 			timer = nil
 			timerCh = nil
 		}
@@ -169,12 +164,6 @@ func (s *Service) run() {
 				timer = time.NewTimer(s.coalesce)
 				timerCh = timer.C
 			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
 				timer.Reset(s.coalesce)
 			}
 		case <-timerCh:

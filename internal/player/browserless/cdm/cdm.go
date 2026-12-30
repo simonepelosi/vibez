@@ -29,9 +29,106 @@ const (
 
 type CDM struct {
 	mu      sync.Mutex
-	ctx     *C.cdm_context_t
+	ctx     unsafe.Pointer
 	certSet bool
 }
+
+var (
+	nativeCreate = func(libraryPath string) unsafe.Pointer {
+		cPath := C.CString(libraryPath)
+		defer C.free(unsafe.Pointer(cPath))
+		return unsafe.Pointer(C.cdm_context_create(cPath))
+	}
+	nativeSetServerCert = func(ctx unsafe.Pointer, cert []byte) int {
+		return int(C.cdm_context_set_server_certificate(
+			(*C.cdm_context_t)(ctx),
+			(*C.uint8_t)(unsafe.Pointer(&cert[0])),
+			C.uint32_t(len(cert)), //nolint:gosec // bounded <= maxCDMInputBytes
+		))
+	}
+	nativeGenerateChallenge = func(ctx unsafe.Pointer, kid []byte) (unsafe.Pointer, uint32, unsafe.Pointer, int) {
+		var outChallenge *C.uint8_t
+		var outChallengeSize C.uint32_t
+		var outSessionID *C.char
+		ret := int(C.cdm_context_generate_challenge(
+			(*C.cdm_context_t)(ctx),
+			(*C.uint8_t)(unsafe.Pointer(&kid[0])),
+			C.uint32_t(len(kid)),
+			&outChallenge,
+			&outChallengeSize,
+			&outSessionID, //nolint:gocritic // CGO wrapper triggers false-positive dupSubExpr
+		))
+		return unsafe.Pointer(outChallenge), uint32(outChallengeSize), unsafe.Pointer(outSessionID), ret
+	}
+	nativeFree     = func(p unsafe.Pointer) { C.free(p) }
+	nativeGoBytes  = func(p unsafe.Pointer, n int) []byte { return C.GoBytes(p, C.int(n)) }
+	nativeGoString = func(p unsafe.Pointer) string { return C.GoString((*C.char)(p)) }
+	nativeUpdate   = func(ctx unsafe.Pointer, sessionID string, license []byte) int {
+		cSessionID := C.CString(sessionID)
+		defer C.free(unsafe.Pointer(cSessionID))
+		return int(C.cdm_context_update_session(
+			(*C.cdm_context_t)(ctx),
+			cSessionID,
+			(*C.uint8_t)(unsafe.Pointer(&license[0])),
+			C.uint32_t(len(license)), //nolint:gosec // bounded <= maxCDMInputBytes
+		))
+	}
+	nativeCloseSession = func(ctx unsafe.Pointer, sessionID string) int {
+		cSessionID := C.CString(sessionID)
+		defer C.free(unsafe.Pointer(cSessionID))
+		return int(C.cdm_context_close_session((*C.cdm_context_t)(ctx), cSessionID))
+	}
+	nativeDecrypt = func(ctx unsafe.Pointer, keyID, iv, input []byte, clearPtr, cipherPtr unsafe.Pointer, numSubs uint32, out []byte) (int, uint32) {
+		var outSize C.uint32_t
+		ret := int(C.cdm_context_decrypt(
+			(*C.cdm_context_t)(ctx),
+			(*C.uint8_t)(unsafe.Pointer(&keyID[0])),
+			C.uint32_t(len(keyID)), //nolint:gosec // bounded <= maxCDMInputBytes
+			(*C.uint8_t)(unsafe.Pointer(&iv[0])),
+			C.uint32_t(len(iv)), //nolint:gosec // bounded <= maxCDMInputBytes
+			(*C.uint8_t)(unsafe.Pointer(&input[0])),
+			C.uint32_t(len(input)), //nolint:gosec // bounded <= maxCDMInputBytes
+			(*C.uint16_t)(clearPtr),
+			(*C.uint32_t)(cipherPtr),
+			C.uint32_t(numSubs),
+			(*C.uint8_t)(unsafe.Pointer(&out[0])),
+			&outSize,
+		))
+		return ret, uint32(outSize)
+	}
+	nativeDecryptBatch = func(
+		ctx unsafe.Pointer,
+		keyID, ivs []byte,
+		ivSizes unsafe.Pointer,
+		in []byte,
+		inSizes, clearPtr, cipherPtr, subCnts unsafe.Pointer,
+		totalSubs, numSamples uint32,
+		out []byte,
+		outSizes unsafe.Pointer,
+	) int {
+		return int(C.cdm_context_decrypt_batch(
+			(*C.cdm_context_t)(ctx),
+			(*C.uint8_t)(unsafe.Pointer(&keyID[0])),
+			C.uint32_t(len(keyID)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
+			(*C.uint8_t)(unsafe.Pointer(&ivs[0])),
+			C.uint32_t(len(ivs)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
+			(*C.uint32_t)(ivSizes),
+			(*C.uint8_t)(unsafe.Pointer(&in[0])),
+			C.uint32_t(len(in)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
+			(*C.uint32_t)(inSizes),
+			(*C.uint16_t)(clearPtr),
+			(*C.uint32_t)(cipherPtr),
+			(*C.uint32_t)(subCnts),
+			C.uint32_t(totalSubs),
+			C.uint32_t(numSamples),
+			(*C.uint8_t)(unsafe.Pointer(&out[0])),
+			(*C.uint32_t)(outSizes),
+		))
+	}
+	nativeDestroy = func(ctx unsafe.Pointer) {
+		C.cdm_context_destroy((*C.cdm_context_t)(ctx))
+	}
+)
 
 // New loads the Widevine CDM shared library from the given path after validating
 // path safety, permissions, ownership, and regular file identity.
@@ -40,10 +137,7 @@ func New(libraryPath string) (*CDM, error) {
 		return nil, err
 	}
 
-	cPath := C.CString(libraryPath)
-	defer C.free(unsafe.Pointer(cPath))
-
-	ctx := C.cdm_context_create(cPath)
+	ctx := nativeCreate(libraryPath)
 	if ctx == nil {
 		return nil, fmt.Errorf("failed to initialize Widevine CDM from %s", libraryPath)
 	}
@@ -66,11 +160,7 @@ func (c *CDM) SetServerCertificate(cert []byte) error {
 		return nil
 	}
 
-	ret := C.cdm_context_set_server_certificate(
-		c.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&cert[0])),
-		C.uint32_t(len(cert)), //nolint:gosec // bounded <= maxCDMInputBytes
-	)
+	ret := nativeSetServerCert(c.ctx, cert)
 	if ret != 0 {
 		return fmt.Errorf("failed to set server certificate: %d", ret)
 	}
@@ -93,30 +183,19 @@ func (c *CDM) GenerateChallenge(kid []byte) ([]byte, string, error) {
 		return nil, "", errors.New("cdm context is closed")
 	}
 
-	var outChallenge *C.uint8_t
-	var outChallengeSize C.uint32_t
-	var outSessionID *C.char
-
-	ret := C.cdm_context_generate_challenge(
-		c.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&kid[0])),
-		C.uint32_t(len(kid)),
-		&outChallenge,
-		&outChallengeSize,
-		&outSessionID,
-	)
+	outChallenge, outChallengeSize, outSessionID, ret := nativeGenerateChallenge(c.ctx, kid)
 	if ret != 0 {
 		return nil, "", fmt.Errorf("failed to generate license challenge: %d", ret)
 	}
-	defer C.free(unsafe.Pointer(outChallenge))
-	defer C.free(unsafe.Pointer(outSessionID))
+	defer nativeFree(outChallenge)
+	defer nativeFree(outSessionID)
 
 	if outChallenge == nil || outSessionID == nil || outChallengeSize == 0 || uint64(outChallengeSize) > math.MaxInt32 {
 		return nil, "", fmt.Errorf("invalid license challenge output size: %d", outChallengeSize)
 	}
 
-	challenge := C.GoBytes(unsafe.Pointer(outChallenge), C.int(outChallengeSize))
-	sessionID := C.GoString(outSessionID)
+	challenge := nativeGoBytes(outChallenge, int(outChallengeSize))
+	sessionID := nativeGoString(outSessionID)
 
 	return challenge, sessionID, nil
 }
@@ -133,15 +212,7 @@ func (c *CDM) UpdateSession(sessionID string, license []byte) error {
 		return errors.New("cdm context is closed")
 	}
 
-	cSessionID := C.CString(sessionID)
-	defer C.free(unsafe.Pointer(cSessionID))
-
-	ret := C.cdm_context_update_session(
-		c.ctx,
-		cSessionID,
-		(*C.uint8_t)(unsafe.Pointer(&license[0])),
-		C.uint32_t(len(license)), //nolint:gosec // bounded <= maxCDMInputBytes
-	)
+	ret := nativeUpdate(c.ctx, sessionID, license)
 	if ret != 0 {
 		return fmt.Errorf("failed to update session with license: %d", ret)
 	}
@@ -164,10 +235,7 @@ func (c *CDM) CloseSession(sessionID string) error {
 		return errors.New("cdm context is closed")
 	}
 
-	cSessionID := C.CString(sessionID)
-	defer C.free(unsafe.Pointer(cSessionID))
-
-	if ret := C.cdm_context_close_session(c.ctx, cSessionID); ret != 0 {
+	if ret := nativeCloseSession(c.ctx, sessionID); ret != 0 {
 		return fmt.Errorf("failed to close session: %d", ret)
 	}
 	return nil
@@ -250,11 +318,9 @@ func (c *CDM) DecryptSubsamplesReuse(scratch *DecryptScratch, keyID, iv, input [
 		scratch.out = make([]byte, len(input))
 	}
 	decrypted := scratch.out[:len(input)]
-	var outSize C.uint32_t
 
-	var clearPtr *C.uint16_t
-	var cipherPtr *C.uint32_t
-	numSubs := C.uint32_t(len(subsamples)) //nolint:gosec // bounded <= maxCDMSubsamples
+	var clearPtr, cipherPtr unsafe.Pointer
+	numSubs := uint32(len(subsamples)) //nolint:gosec // bounded <= maxCDMSubsamples
 	if len(subsamples) > 0 {
 		if cap(scratch.clear) < len(subsamples) {
 			scratch.clear = make([]C.uint16_t, len(subsamples))
@@ -266,24 +332,11 @@ func (c *CDM) DecryptSubsamplesReuse(scratch *DecryptScratch, keyID, iv, input [
 			clearBytes[i] = C.uint16_t(sub.ClearBytes)
 			cipherBytes[i] = C.uint32_t(sub.CipherBytes)
 		}
-		clearPtr = &clearBytes[0]
-		cipherPtr = &cipherBytes[0]
+		clearPtr = unsafe.Pointer(&clearBytes[0])
+		cipherPtr = unsafe.Pointer(&cipherBytes[0])
 	}
 
-	ret := C.cdm_context_decrypt(
-		c.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&keyID[0])),
-		C.uint32_t(len(keyID)), //nolint:gosec // bounded <= maxCDMInputBytes
-		(*C.uint8_t)(unsafe.Pointer(&iv[0])),
-		C.uint32_t(len(iv)), //nolint:gosec // bounded <= maxCDMInputBytes
-		(*C.uint8_t)(unsafe.Pointer(&input[0])),
-		C.uint32_t(len(input)), //nolint:gosec // bounded <= maxCDMInputBytes
-		clearPtr,
-		cipherPtr,
-		numSubs,
-		(*C.uint8_t)(unsafe.Pointer(&decrypted[0])),
-		&outSize,
-	)
+	ret, outSize := nativeDecrypt(c.ctx, keyID, iv, input, clearPtr, cipherPtr, numSubs, decrypted)
 	if ret != 0 {
 		return nil, fmt.Errorf("decryption failed with status %d", ret)
 	}
@@ -391,30 +444,26 @@ func (c *CDM) DecryptBatch(scratch *DecryptScratch, keyID []byte, samples []Batc
 		}
 	}
 
-	var clearPtr *C.uint16_t
-	var cipherPtr *C.uint32_t
+	var clearPtr, cipherPtr unsafe.Pointer
 	if len(scratch.clear) > 0 {
-		clearPtr = &scratch.clear[0]
-		cipherPtr = &scratch.cipher[0]
+		clearPtr = unsafe.Pointer(&scratch.clear[0])
+		cipherPtr = unsafe.Pointer(&scratch.cipher[0])
 	}
 
-	ret := C.cdm_context_decrypt_batch(
+	ret := nativeDecryptBatch(
 		c.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&keyID[0])),
-		C.uint32_t(len(keyID)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
-		(*C.uint8_t)(unsafe.Pointer(&scratch.ivs[0])),
-		C.uint32_t(len(scratch.ivs)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
-		&ivSizes[0],
-		(*C.uint8_t)(unsafe.Pointer(&scratch.in[0])),
-		C.uint32_t(len(scratch.in)), //nolint:gosec // G115: bounded <= maxCDMInputBytes
-		&inSizes[0],
+		keyID,
+		scratch.ivs,
+		unsafe.Pointer(&ivSizes[0]),
+		scratch.in,
+		unsafe.Pointer(&inSizes[0]),
 		clearPtr,
 		cipherPtr,
-		&subCnts[0],
-		C.uint32_t(len(scratch.clear)), //nolint:gosec // G115: bounded <= maxCDMBatchSubsamples
-		C.uint32_t(n),                  //nolint:gosec // G115: bounded <= maxCDMBatchSamples
-		(*C.uint8_t)(unsafe.Pointer(&outBuf[0])),
-		&outSizes[0],
+		unsafe.Pointer(&subCnts[0]),
+		uint32(len(scratch.clear)), //nolint:gosec // G115: bounded <= maxCDMBatchSubsamples
+		uint32(n),                  //nolint:gosec // G115: bounded <= maxCDMBatchSamples
+		outBuf,
+		unsafe.Pointer(&outSizes[0]),
 	)
 	if ret != 0 {
 		return nil, fmt.Errorf("batch decryption failed with status %d", ret)
@@ -438,7 +487,7 @@ func (c *CDM) Close() error {
 	defer c.mu.Unlock()
 
 	if c.ctx != nil {
-		C.cdm_context_destroy(c.ctx)
+		nativeDestroy(c.ctx)
 		c.ctx = nil
 	}
 	return nil

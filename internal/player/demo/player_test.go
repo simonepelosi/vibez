@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simone-vibes/vibez/internal/audioquality"
 	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/player/demo"
 	demodp "github.com/simone-vibes/vibez/internal/provider/demo"
@@ -528,5 +529,102 @@ func TestClose_Idempotent(t *testing.T) {
 	p := demo.New()
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// --- SetAudioBitrate / SetEqualizer / Queue / QueueIndex ---
+
+func TestSetAudioBitrate_ValidAndInvalid(t *testing.T) {
+	p := newPlayer(t)
+	if err := p.SetAudioBitrate(audioquality.StandardKbps); err != nil {
+		t.Fatalf("SetAudioBitrate(StandardKbps): %v", err)
+	}
+	if got := state(t, p).Bitrate; got != audioquality.StandardKbps {
+		t.Errorf("Bitrate = %d, want %d", got, audioquality.StandardKbps)
+	}
+	if err := p.SetAudioBitrate(128); err == nil {
+		t.Fatal("SetAudioBitrate(128) = nil, want error")
+	}
+}
+
+func TestSetEqualizer_Noop(t *testing.T) {
+	p := newPlayer(t)
+	if err := p.SetEqualizer([]player.EQBand{{Frequency: 60, Gain: 3}}); err != nil {
+		t.Fatalf("SetEqualizer: %v", err)
+	}
+}
+
+func TestQueueAndQueueIndex(t *testing.T) {
+	p := newPlayer(t)
+	q := p.Queue()
+	if len(q) != len(demodp.Tracks) {
+		t.Fatalf("len(Queue()) = %d, want %d", len(q), len(demodp.Tracks))
+	}
+	// Mutating the returned slice must not mutate the player's queue.
+	q[0].Title = "mutated"
+	if p.Queue()[0].Title == "mutated" {
+		t.Error("Queue() returned aliased slice")
+	}
+
+	if idx := p.QueueIndex(); idx != 0 {
+		t.Errorf("QueueIndex() = %d, want 0", idx)
+	}
+	if err := p.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if idx := p.QueueIndex(); idx != 1 {
+		t.Errorf("QueueIndex() after Next = %d, want 1", idx)
+	}
+	if err := p.ClearQueue(); err != nil {
+		t.Fatalf("ClearQueue: %v", err)
+	}
+	if idx := p.QueueIndex(); idx != -1 {
+		t.Errorf("QueueIndex() after ClearQueue = %d, want -1", idx)
+	}
+}
+
+func TestRemoveFromQueue_ClampsTailIndexAndResetsOverflowPosition(t *testing.T) {
+	p := newPlayer(t)
+	// d2 ("Pyramids", 9m02s) is longer than d8 ("Kill Bill", 2m33s).
+	if err := p.SetQueue([]string{"d2", "d8"}); err != nil {
+		t.Fatalf("SetQueue: %v", err)
+	}
+	if err := p.Seek(4 * time.Minute); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	// Removing index 0 makes d8 active; Position (4m) > d8.Duration (2m33s) must reset to 0.
+	if err := p.RemoveFromQueue(0); err != nil {
+		t.Fatalf("RemoveFromQueue(0): %v", err)
+	}
+	st := state(t, p)
+	if st.Track == nil || st.Track.ID != "d8" {
+		t.Fatalf("Track = %+v, want d8", st.Track)
+	}
+	if st.Position != 0 {
+		t.Errorf("Position = %v, want 0 after shorter track became active", st.Position)
+	}
+
+	// Removing the last track while idx points at the last slot clamps idx back into range.
+	if err := p.SetQueue([]string{"d1", "d2"}); err != nil {
+		t.Fatalf("SetQueue: %v", err)
+	}
+	if err := p.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if err := p.RemoveFromQueue(1); err != nil {
+		t.Fatalf("RemoveFromQueue(1): %v", err)
+	}
+	if idx := p.QueueIndex(); idx != 0 {
+		t.Errorf("QueueIndex() after removing tail = %d, want 0", idx)
+	}
+}
+
+func TestSubscribe_FullChannelDropsWithoutBlocking(t *testing.T) {
+	p := newPlayer(t)
+	_ = p.Subscribe()
+	for range 20 {
+		if err := p.Pause(); err != nil {
+			t.Fatalf("Pause: %v", err)
+		}
 	}
 }

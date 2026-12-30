@@ -37,6 +37,9 @@ const (
 
 var (
 	ErrClosed = errors.New("discord ipc connection closed")
+
+	jsonMarshal = json.Marshal
+	ipcPathsFn  = candidateIPCPaths
 )
 
 // IPCClient handles communication with the local Discord client over its IPC endpoint
@@ -49,7 +52,7 @@ type IPCClient struct {
 
 // DialIPC locates and connects to an active Discord IPC endpoint.
 func DialIPC() (*IPCClient, error) {
-	for _, p := range candidateIPCPaths() {
+	for _, p := range ipcPathsFn() {
 		conn, err := dialIPCPath(p)
 		if err == nil {
 			return &IPCClient{conn: conn}, nil
@@ -64,7 +67,7 @@ func (c *IPCClient) Handshake(clientID string) error {
 		"v":         1,
 		"client_id": clientID,
 	}
-	data, err := json.Marshal(req)
+	data, err := jsonMarshal(req)
 	if err != nil {
 		return err
 	}

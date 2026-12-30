@@ -141,15 +141,17 @@ func (m *Matcher) Count() int {
 	return len(m.entries)
 }
 
+var maxMatcherEntries = math.MaxInt32
+
 func (m *Matcher) addTrack(t provider.Track) {
-	if len(m.entries) >= math.MaxInt32 {
+	if len(m.entries) >= maxMatcherEntries {
 		return
 	}
 	normArtist := normalizeMetaField(t.Artist, "unknown artist")
 	normAlbum := normalizeMetaField(t.Album, "unknown album")
 	normTitle := normalizeMetaField(t.Title, "")
 
-	idx := int32(len(m.entries)) //nolint:gosec // G115: guarded by math.MaxInt32 check above
+	idx := int32(len(m.entries)) //nolint:gosec // G115: guarded by maxMatcherEntries check above
 	entry := matchEntry{
 		localPath:   t.LocalPath,
 		localFormat: t.LocalFormat,

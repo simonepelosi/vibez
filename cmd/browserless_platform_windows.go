@@ -5,9 +5,19 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/player/browserless"
 	"github.com/simone-vibes/vibez/internal/player/smtc"
 )
+
+type smtcServer interface {
+	Update(player.State)
+	Close() error
+}
+
+var newSMTCServer = func(p *browserless.Player, log func(string)) (smtcServer, error) {
+	return smtc.NewServer(p, log)
+}
 
 func browserlessBackendLabel(audioBitrateKbps int) string {
 	return fmt.Sprintf("Browserless (In-Process Widevine + Media Foundation) · %d kbps AAC", audioBitrateKbps)
@@ -17,7 +27,7 @@ func browserlessBackendLabel(audioBitrateKbps int) string {
 // Controls, which the media keys, the volume flyout and widgets such as YASB
 // use. SMTC is optional: when it cannot start, vibez logs why and plays on.
 func setupBrowserlessPlatform(p *browserless.Player, log func(string)) {
-	srv, err := smtc.NewServer(p, log)
+	srv, err := newSMTCServer(p, log)
 	if err != nil {
 		log("[smtc] media keys and the now-playing widget are unavailable: " + err.Error())
 		return

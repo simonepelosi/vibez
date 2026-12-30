@@ -125,9 +125,6 @@ func readFLACDuration(r io.ReadSeeker) time.Duration {
 		last := (bh[0] & 0x80) != 0
 		blockType := bh[0] & 0x7f
 		length := int64(bh[1])<<16 | int64(bh[2])<<8 | int64(bh[3])
-		if length < 0 {
-			return 0
-		}
 		if blockType == 0 && length >= 18 {
 			var si [18]byte
 			if _, err := io.ReadFull(r, si[:]); err != nil {
@@ -361,6 +358,9 @@ func walkMP4BoxesBounded(r io.ReadSeeker, start, end int64, depth int, budget *i
 func readMP3Duration(r io.ReadSeeker) time.Duration {
 	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil || fileSize <= 0 {
+		return 0
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0
 	}
 	if err := skipID3v2(r); err != nil {

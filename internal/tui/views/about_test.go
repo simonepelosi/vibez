@@ -9,8 +9,17 @@ import (
 )
 
 func TestAboutModel(t *testing.T) {
+	origOpen := openURL
+	var opened []string
+	openURL = func(raw string) error {
+		opened = append(opened, raw)
+		return nil
+	}
+	t.Cleanup(func() { openURL = origOpen })
+
 	m := NewAbout()
 	m.SetSize(80, 20)
+	m.SetSize(80, 20) // idempotent resize
 
 	// Test initial View
 	view := m.View()
@@ -53,6 +62,10 @@ func TestAboutModel(t *testing.T) {
 		t.Fatal("expected non-nil command for d key")
 	}
 	_ = cmd()
+
+	if len(opened) != 2 || opened[0] != "https://ko-fi.com/pelpsi" || opened[1] != "https://ko-fi.com/pelpsi" {
+		t.Fatalf("opened URLs = %v, want two ko-fi links", opened)
+	}
 }
 
 var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)

@@ -648,4 +648,80 @@ func TestMetadataOf_SanitizesTextAndBlocksSSRFArtworkURL(t *testing.T) {
 	if valid.ArtworkURL == "" {
 		t.Error("valid https artwork URL was unexpectedly stripped")
 	}
+
+	// Safe public HTTPS URL that provider.Clean still modifies (e.g. U+2028 line separator).
+	dirty := metadataOf(&provider.Track{
+		Title:      strings.Repeat("é", maxSMTCStringRunes+10),
+		ArtworkURL: "https://is1-ssl.mzstatic.com/image/cover\u2028.jpg",
+	})
+	if dirty.ArtworkURL != "" {
+		t.Errorf("metadataOf allowed dirty ArtworkURL -> %q", dirty.ArtworkURL)
+	}
+	if got := len([]rune(dirty.Title)); got != maxSMTCStringRunes {
+		t.Errorf("sanitized title rune len = %d, want %d", got, maxSMTCStringRunes)
+	}
+}
+
+func TestEventKindAndPlaybackStatusStrings(t *testing.T) {
+	eventCases := []struct {
+		kind eventKind
+		want string
+	}{
+		{eventPlay, "play"},
+		{eventPause, "pause"},
+		{eventStop, "stop"},
+		{eventNext, "next"},
+		{eventPrevious, "previous"},
+		{eventSeek, "seek"},
+		{eventKind(99), "event(99)"},
+	}
+	for _, tc := range eventCases {
+		if got := tc.kind.String(); got != tc.want {
+			t.Errorf("eventKind(%d).String() = %q, want %q", tc.kind, got, tc.want)
+		}
+	}
+
+	statusCases := []struct {
+		status playbackStatus
+		want   string
+	}{
+		{statusClosed, "Closed"},
+		{statusChanging, "Changing"},
+		{statusStopped, "Stopped"},
+		{statusPlaying, "Playing"},
+		{statusPaused, "Paused"},
+		{playbackStatus(99), "Unknown"},
+	}
+	for _, tc := range statusCases {
+		if got := tc.status.String(); got != tc.want {
+			t.Errorf("playbackStatus(%d).String() = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestServerDispatchUnknownEventIsNoop(t *testing.T) {
+	h := newHarness(t)
+	if err := h.srv.dispatch(event{kind: eventKind(99)}); err != nil {
+		t.Fatalf("dispatch(unknown) = %v, want nil", err)
+	}
+	h.ctrl.assertNoCall(t, 20*time.Millisecond)
+}
+
+func TestServerRunLogsDrainsBufferedMessagesOnDone(t *testing.T) {
+	const count = logQueueSize
+	var got []string
+	s := &Server{
+		logf: func(msg string) { got = append(got, msg) },
+		logs: make(chan string, count),
+		done: make(chan struct{}),
+	}
+	for range count {
+		s.logs <- "msg"
+	}
+	close(s.done)
+	s.workers.Add(1)
+	s.runLogs()
+	if len(got) != count {
+		t.Fatalf("drained %d log messages, want %d", len(got), count)
+	}
 }

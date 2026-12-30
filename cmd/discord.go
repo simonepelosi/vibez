@@ -6,6 +6,16 @@ import (
 	playerpkg "github.com/simone-vibes/vibez/internal/player"
 )
 
+type closer interface {
+	Close() error
+}
+
+var discordStart = func(clientID string, player interface {
+	Subscribe() <-chan playerpkg.State
+}, log func(string)) closer {
+	return discord.Start(clientID, player, log)
+}
+
 func startDiscordRPC(cfg *config.Config, player interface {
 	Subscribe() <-chan playerpkg.State
 }, log func(string)) func() {
@@ -16,7 +26,7 @@ func startDiscordRPC(cfg *config.Config, player interface {
 	if clientID == "" {
 		clientID = discord.DefaultClientID
 	}
-	svc := discord.Start(clientID, player, log)
+	svc := discordStart(clientID, player, log)
 	return func() {
 		_ = svc.Close()
 	}

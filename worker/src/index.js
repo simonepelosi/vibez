@@ -84,6 +84,10 @@ function json(body, status = 200, extra = {}) {
 
 let cached = null; // { token, exp } for this isolate
 
+export function resetCache() {
+  cached = null;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);

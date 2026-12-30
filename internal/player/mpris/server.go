@@ -48,9 +48,24 @@ type Controller interface {
 	SetShuffle(on bool) error
 }
 
+// mprisServerConn abstracts the *dbus.Conn methods used by Server and properties.
+type mprisServerConn interface {
+	Auth([]dbus.Auth) error
+	Hello() error
+	Export(any, dbus.ObjectPath, string) error
+	ExportMethodTable(map[string]any, dbus.ObjectPath, string) error
+	RequestName(string, dbus.RequestNameFlags) (dbus.RequestNameReply, error)
+	Emit(dbus.ObjectPath, string, ...any) error
+	Close() error
+}
+
+var openSessionBusPrivate = func() (mprisServerConn, error) {
+	return dbus.SessionBusPrivate()
+}
+
 // Server is the MPRIS D-Bus server for vibez. Create with NewServer.
 type Server struct {
-	conn  *dbus.Conn
+	conn  mprisServerConn
 	props *properties
 
 	mu                   sync.Mutex
@@ -105,11 +120,7 @@ func trackObjectPath(track *provider.Track) dbus.ObjectPath {
 	} else {
 		sum = sha256.Sum256([]byte(identity))
 	}
-	path := dbus.ObjectPath(fmt.Sprintf("/org/vibez/track/%s_%x", namespace, sum))
-	if !path.IsValid() {
-		panic(fmt.Sprintf("mpris: generated invalid track path %q", path))
-	}
-	return path
+	return dbus.ObjectPath(fmt.Sprintf("/org/vibez/track/%s_%x", namespace, sum))
 }
 
 // ── D-Bus method objects ──────────────────────────────────────────────────
@@ -195,7 +206,7 @@ func (p *playerObj) openUri(_ string) *dbus.Error { return nil }
 // NewServer registers org.mpris.MediaPlayer2.vibez on the session bus and
 // returns the server. Call Close when done.
 func NewServer(ctrl Controller) (*Server, error) {
-	conn, err := dbus.SessionBusPrivate()
+	conn, err := openSessionBusPrivate()
 	if err != nil {
 		return nil, fmt.Errorf("mpris: session bus: %w", err)
 	}

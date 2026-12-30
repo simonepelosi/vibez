@@ -120,8 +120,10 @@ func (m *Model) forgetSavedQueue() {
 	}
 }
 
+var removeSavedSession = session.Remove
+
 func (m *Model) removeSavedQueue() {
-	if err := session.Remove(m.cfg.SessionsDir()); err != nil {
+	if err := removeSavedSession(m.cfg.SessionsDir()); err != nil {
 		m.appendLog("[queue] " + err.Error())
 	}
 }

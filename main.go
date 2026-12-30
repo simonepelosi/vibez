@@ -11,9 +11,14 @@ import (
 // heap spikes promptly while still allowing an explicit GOMEMLIMIT override.
 const defaultMemoryLimitBytes = 48 << 20
 
+var (
+	executeCmd     = cmd.Execute
+	setMemoryLimit = debug.SetMemoryLimit
+)
+
 func main() {
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(defaultMemoryLimitBytes)
+		setMemoryLimit(defaultMemoryLimitBytes)
 	}
-	cmd.Execute()
+	executeCmd()
 }

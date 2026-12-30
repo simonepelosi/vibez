@@ -16,6 +16,11 @@ import (
 	"github.com/simone-vibes/vibez/internal/player/browserless/cdm"
 )
 
+var (
+	cdmOpenRegularNoFollow = cdm.OpenRegularNoFollow
+	cdmCandidatePaths      = candidatePaths
+)
+
 func isSafeAbsCDMPath(p string) bool {
 	return cdm.IsSafeAbsPath(p)
 }
@@ -43,7 +48,7 @@ func hasValidCDMBinaryMagicForOS(hdr []byte, targetOS string) bool {
 }
 
 func verifyCDMBinaryMagic(path string) bool {
-	f, err := cdm.OpenRegularNoFollow(path)
+	f, err := cdmOpenRegularNoFollow(path)
 	if err != nil {
 		return false
 	}
@@ -67,7 +72,7 @@ func validateCDMCandidate(path string) (os.FileInfo, error) {
 	if fi.Size() <= 100000 {
 		return nil, fmt.Errorf("candidate file too small (%d bytes)", fi.Size())
 	}
-	f, err := cdm.OpenRegularNoFollow(path)
+	f, err := cdmOpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +89,7 @@ func isValidCDMCandidate(path string) (os.FileInfo, bool) {
 }
 
 func copyCDMFileAtomic(srcPath, destPath string) error {
-	src, err := cdm.OpenRegularNoFollow(srcPath)
+	src, err := cdmOpenRegularNoFollow(srcPath)
 	if err != nil {
 		return err
 	}
@@ -96,7 +101,7 @@ func copyCDMFileAtomic(srcPath, destPath string) error {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".tmp-*")
+	tmp, err := osCreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -109,20 +114,20 @@ func copyCDMFileAtomic(srcPath, destPath string) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0700); err != nil {
+	if err := fileChmod(tmp, 0700); err != nil {
 		return err
 	}
-	n, err := io.Copy(tmp, io.LimitReader(src, maxCDMBytes+1))
+	n, err := fileCopy(tmp, io.LimitReader(src, maxCDMBytes+1))
 	if err != nil {
 		return err
 	}
 	if n > maxCDMBytes {
 		return fmt.Errorf("cdm binary exceeds %d bytes limit", maxCDMBytes)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := fileSync(tmp); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := fileClose(tmp); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
@@ -154,7 +159,7 @@ func findCDM(report func(string)) (string, string) {
 
 	var bestPath string
 	var bestMod time.Time
-	for _, p := range candidatePaths() {
+	for _, p := range cdmCandidatePaths() {
 		fi, ok := isValidCDMCandidate(p)
 		if !ok {
 			continue

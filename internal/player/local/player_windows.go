@@ -82,12 +82,14 @@ type Player struct {
 	closeOnce sync.Once
 }
 
+var openNativeEngineFn = openNativeEngine
+
 // New starts a native Windows audio engine for local playback. Nothing plays
 // until the queue is loaded and started.
 func New(onLog func(string)) (*Player, error) {
 	p := newPlayer()
 	p.onLog = onLog
-	eng, err := openNativeEngine(p)
+	eng, err := openNativeEngineFn(p)
 	if err != nil {
 		return nil, fmt.Errorf("local player: %w", err)
 	}

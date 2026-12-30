@@ -2,14 +2,20 @@ package art
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	urlpkg "net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -284,5 +290,204 @@ func TestDecodeBounded_DownsamplesOversizedCoverToMaxDecodedDim(t *testing.T) {
 	}
 	if _, ok := decoded.(*image.RGBA); !ok {
 		t.Fatalf("downsampled type = %T, want *image.RGBA", decoded)
+	}
+}
+
+type stubRoundTripper struct {
+	fn func(*http.Request) (*http.Response, error)
+}
+
+func (s stubRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return s.fn(r)
+}
+
+type errCloseBody struct {
+	io.Reader
+	closeErr error
+}
+
+func (e *errCloseBody) Close() error { return e.closeErr }
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+func buildPNGHeader(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("\x89PNG\r\n\x1a\n")
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // RGB
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
+	buf.Write(lenBuf[:])
+	buf.WriteString("IHDR")
+	buf.Write(ihdr[:])
+	crc := crc32.NewIEEE()
+	_, _ = crc.Write([]byte("IHDR"))
+	_, _ = crc.Write(ihdr[:])
+	var crcBuf [4]byte
+	binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+	buf.Write(crcBuf[:])
+	return buf.Bytes()
+}
+
+func TestArtCompleteCoverage(t *testing.T) {
+	_ = SupportsColor()
+
+	// CheckRedirect cases
+	c := NewSafeHTTPClient(time.Second)
+	mustURL := func(raw string) *urlpkg.URL {
+		u, err := urlpkg.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	reqHTTPS := &http.Request{URL: mustURL("https://example.com/a.jpg")}
+	reqHTTP := &http.Request{URL: mustURL("http://example.com/a.jpg")}
+	reqUser := &http.Request{URL: mustURL("https://u:p@example.com/a.jpg")}
+	reqFTP := &http.Request{URL: mustURL("ftp://example.com/a.jpg")}
+
+	if err := c.CheckRedirect(reqHTTPS, make([]*http.Request, 5)); err == nil {
+		t.Fatal("expected error at 5 redirects")
+	}
+	if err := c.CheckRedirect(reqUser, nil); err == nil {
+		t.Fatal("expected error on userinfo redirect")
+	}
+	if err := c.CheckRedirect(reqFTP, nil); err == nil {
+		t.Fatal("expected error on ftp redirect")
+	}
+	if err := c.CheckRedirect(reqHTTP, []*http.Request{reqHTTPS}); err == nil {
+		t.Fatal("expected error on https->http downgrade")
+	}
+	if err := c.CheckRedirect(reqHTTPS, []*http.Request{reqHTTPS}); err != nil {
+		t.Fatalf("unexpected error on valid https redirect: %v", err)
+	}
+
+	// fetchAndDecode validation & HTTP responses
+	var nilCtx context.Context
+	if _, err := fetchAndDecode(nilCtx, c, "https://example.com/a.jpg", 1024, false); err == nil {
+		t.Fatal("expected error for nil ctx")
+	}
+	if _, err := fetchAndDecode(t.Context(), c, "", 1024, false); err == nil {
+		t.Fatal("expected error for empty url")
+	}
+	if _, err := fetchAndDecode(t.Context(), c, "https://example.com/a.jpg", 0, false); err == nil {
+		t.Fatal("expected error for non-positive maxBytes")
+	}
+	if _, err := fetchAndDecode(t.Context(), c, "https://example.com/%zz", 1024, false); err == nil {
+		t.Fatal("expected error for bad URL escape")
+	}
+	if _, err := fetchAndDecode(t.Context(), c, "example.com/a.jpg", 1024, false); err == nil {
+		t.Fatal("expected error for missing scheme")
+	}
+	if _, err := fetchAndDecode(t.Context(), nil, "https://example.com/a.jpg", 1024, false); err == nil {
+		t.Fatal("expected error for nil client")
+	}
+
+	origNewReq := httpNewRequestWithContext
+	httpNewRequestWithContext = func(context.Context, string, string, io.Reader) (*http.Request, error) {
+		return nil, errors.New("req boom")
+	}
+	if _, err := fetchAndDecode(t.Context(), c, "https://example.com/a.jpg", 1024, false); err == nil {
+		t.Fatal("expected error from httpNewRequestWithContext")
+	}
+	httpNewRequestWithContext = origNewReq
+
+	var pngBuf bytes.Buffer
+	img1 := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	_ = png.Encode(&pngBuf, img1)
+
+	clientOK := &http.Client{Transport: stubRoundTripper{fn: func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       &errCloseBody{Reader: bytes.NewReader(pngBuf.Bytes()), closeErr: errors.New("close err")},
+		}, nil
+	}}}
+	if _, err := fetchAndDecode(t.Context(), clientOK, "https://example.com/a.png", 1<<20, false); err != nil {
+		t.Fatalf("fetchAndDecode OK failed: %v", err)
+	}
+
+	client404 := &http.Client{Transport: stubRoundTripper{fn: func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(strings.NewReader("nope")),
+		}, nil
+	}}}
+	if _, err := fetchAndDecode(t.Context(), client404, "https://example.com/a.png", 1<<20, false); err == nil {
+		t.Fatal("expected error for 404")
+	}
+
+	// decodeDataURL errors
+	for _, badData := range []string{
+		"data:image/png",
+		"data:text/plain;base64,abc",
+		"data:image/png;utf8,abc",
+	} {
+		if _, err := decodeDataURL(badData, 1024); err == nil {
+			t.Errorf("decodeDataURL(%q) = nil, want error", badData)
+		}
+	}
+
+	// decodeBounded errors
+	if _, err := decodeBounded(nil, 1024); err == nil {
+		t.Fatal("expected error for nil reader")
+	}
+	if _, err := decodeBounded(strings.NewReader("x"), 0); err == nil {
+		t.Fatal("expected error for non-positive maxBytes")
+	}
+	if _, err := decodeBounded(errReader{}, 1024); err == nil {
+		t.Fatal("expected error for errReader")
+	}
+
+	// Invalid dimensions (0x0) via imageDecodeConfig seam
+	origDecodeCfg := imageDecodeConfig
+	imageDecodeConfig = func(io.Reader) (image.Config, string, error) {
+		return image.Config{Width: 0, Height: 10}, "png", nil
+	}
+	if _, err := decodeBounded(bytes.NewReader(pngBuf.Bytes()), 1<<20); err == nil {
+		t.Fatal("expected error for 0x10 config")
+	}
+	imageDecodeConfig = origDecodeCfg
+
+	// Pixel count exceeds MaxArtworkPixels (4096*4096 > 16_000_000)
+	if _, err := decodeBounded(bytes.NewReader(buildPNGHeader(4096, 4096)), 1<<20); err == nil || !strings.Contains(err.Error(), "pixels") {
+		t.Fatalf("expected pixels limit error, got %v", err)
+	}
+
+	// Valid IHDR header but truncated PNG body fails image.Decode
+	if _, err := decodeBounded(bytes.NewReader(buildPNGHeader(4, 4)), 1<<20); err == nil {
+		t.Fatal("expected decode error for truncated PNG")
+	}
+
+	// Downsample edge cases + portrait image
+	if Downsample(nil, 10) != nil {
+		t.Fatal("Downsample(nil) != nil")
+	}
+	if Downsample(img1, 0) != img1 {
+		t.Fatal("Downsample(maxDim=0) did not return input")
+	}
+	portrait := image.NewRGBA(image.Rect(0, 0, 128, 512))
+	ds := Downsample(portrait, 256)
+	if ds.Bounds().Dy() != 256 || ds.Bounds().Dx() != 64 {
+		t.Fatalf("portrait Downsample bounds = %v, want 64x256", ds.Bounds())
+	}
+
+	// Empty image in RenderHalfBlocks + newPixelSource default (*image.Gray) + computeXRanges >256 + averageBox n==0
+	empty := image.NewRGBA(image.Rect(0, 0, 0, 0))
+	if got := RenderHalfBlocks(empty, Size{Width: 2, Height: 2}); got != nil {
+		t.Fatalf("RenderHalfBlocks(empty) = %v, want nil", got)
+	}
+	gray := image.NewGray(image.Rect(0, 0, 4, 4))
+	gray.SetGray(0, 0, color.Gray{Y: 200})
+	if got := RenderHalfBlocks(gray, Size{Width: 300, Height: 1}); len(got) != 1 {
+		t.Fatalf("RenderHalfBlocks(gray, 300x1) len = %d, want 1", len(got))
+	}
+	src := newPixelSource(gray)
+	if r, g, b := src.averageBox(0, 0, 0, 0); r != 0 || g != 0 || b != 0 {
+		t.Fatalf("averageBox(empty) = %d,%d,%d, want 0,0,0", r, g, b)
 	}
 }

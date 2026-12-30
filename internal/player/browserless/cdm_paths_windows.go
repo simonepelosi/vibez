@@ -16,11 +16,7 @@ func absEnvPath(name string) string {
 	if !cdm.IsSafeAbsPath(val) {
 		return ""
 	}
-	cleaned := filepath.Clean(val)
-	if !cdm.IsSafeAbsPath(cleaned) {
-		return ""
-	}
-	return cleaned
+	return filepath.Clean(val)
 }
 
 // Standard locations where widevinecdm.dll may exist on Windows: Chromium
@@ -88,14 +84,10 @@ func candidatePaths() []string {
 // Returns "" if no user-scoped cache or profile directory can be resolved safely.
 func DefaultCDMPath() string {
 	if dir, err := os.UserCacheDir(); err == nil && cdm.IsSafeAbsPath(dir) {
-		if cleaned := filepath.Clean(dir); cdm.IsSafeAbsPath(cleaned) {
-			return filepath.Join(cleaned, "vibez", "cdm", cdmLibName)
-		}
+		return filepath.Join(filepath.Clean(dir), "vibez", "cdm", cdmLibName)
 	}
 	if home, err := os.UserHomeDir(); err == nil && cdm.IsSafeAbsPath(home) {
-		if cleaned := filepath.Clean(home); cdm.IsSafeAbsPath(cleaned) {
-			return filepath.Join(cleaned, "AppData", "Local", "vibez", "cdm", cdmLibName)
-		}
+		return filepath.Join(filepath.Clean(home), "AppData", "Local", "vibez", "cdm", cdmLibName)
 	}
 	return ""
 }

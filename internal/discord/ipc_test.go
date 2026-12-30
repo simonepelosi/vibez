@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -449,4 +450,340 @@ func FuzzReadFrame(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, data []byte) {
 		_, _, _ = readFrameFrom(bytes.NewReader(data))
 	})
+}
+
+type failWriteConn struct {
+	net.Conn
+	failOnCall int
+	calls      int
+}
+
+func (f *failWriteConn) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls == f.failOnCall {
+		return 0, errors.New("write boom")
+	}
+	return len(p), nil
+}
+
+func (f *failWriteConn) SetWriteDeadline(time.Time) error { return nil }
+func (f *failWriteConn) Close() error                     { return nil }
+
+func TestDialIPC_NoActiveEndpoint(t *testing.T) {
+	origPaths := ipcPathsFn
+	t.Cleanup(func() { ipcPathsFn = origPaths })
+
+	ipcPathsFn = func() []string { return nil }
+	if _, err := DialIPC(); err == nil || !strings.Contains(err.Error(), "no active discord ipc") {
+		t.Fatalf("DialIPC() = %v, want no active endpoint error", err)
+	}
+}
+
+func TestIPCClient_WriteAndReadErrors(t *testing.T) {
+	// Closed/nil-conn ReadFrame and Close return deterministic results.
+	c := &IPCClient{}
+	if _, _, err := c.ReadFrame(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ReadFrame(nil conn) = %v, want ErrClosed", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close(nil conn) = %v, want nil", err)
+	}
+
+	// Oversized frame rejected before touching conn.
+	if err := c.WriteFrame(OpFrame, make([]byte, maxIPCFrameSize+1)); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("WriteFrame(oversized) = %v, want exceeds error", err)
+	}
+
+	// Header write succeeds, payload write fails.
+	fc := &failWriteConn{failOnCall: 2}
+	c = &IPCClient{conn: fc}
+	if err := c.WriteFrame(OpFrame, []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "write boom") {
+		t.Fatalf("WriteFrame(payload fail) = %v, want write boom", err)
+	}
+
+	// Truncated payload in readFrameFrom.
+	var buf bytes.Buffer
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], OpFrame)
+	binary.LittleEndian.PutUint32(hdr[4:8], 10)
+	buf.Write(hdr[:])
+	buf.WriteString("ab")
+	if _, _, err := readFrameFrom(&buf); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("readFrameFrom(truncated) = %v, want ErrUnexpectedEOF", err)
+	}
+
+	// sanitizeIPCPreview truncates >256 bytes and strips control chars.
+	long := bytes.Repeat([]byte("a"), 300)
+	if got := sanitizeIPCPreview(long); len(got) != 256 {
+		t.Errorf("len(sanitizeIPCPreview(300)) = %d, want 256", len(got))
+	}
+	if got := sanitizeIPCPreview([]byte("hi\x00\x1b\x7f\u0085!")); got != "hi!" {
+		t.Errorf("sanitizeIPCPreview(ctrl) = %q, want 'hi!'", got)
+	}
+}
+
+func TestIPCClient_HandshakeErrorsAndOnFrame(t *testing.T) {
+	t.Run("marshal error", func(t *testing.T) {
+		origMarshal := jsonMarshal
+		t.Cleanup(func() { jsonMarshal = origMarshal })
+		jsonMarshal = func(any) ([]byte, error) { return nil, errors.New("marshal boom") }
+
+		c := &IPCClient{}
+		if err := c.Handshake(DefaultClientID); err == nil || !strings.Contains(err.Error(), "marshal boom") {
+			t.Fatalf("Handshake(marshal err) = %v", err)
+		}
+	})
+
+	t.Run("write error", func(t *testing.T) {
+		c := &IPCClient{} // nil conn -> ErrClosed
+		if err := c.Handshake(DefaultClientID); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Handshake(closed) = %v, want ErrClosed", err)
+		}
+	})
+
+	t.Run("OpClose rejection", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		go func() {
+			_, _, _ = readTestFrame(c2)
+			_ = writeTestFrame(c2, OpClose, []byte(`{"message":"bad client"}`))
+		}()
+		client := &IPCClient{conn: c1}
+		if err := client.Handshake(DefaultClientID); err == nil || !strings.Contains(err.Error(), "handshake rejected") {
+			t.Fatalf("Handshake(OpClose) = %v, want handshake rejected", err)
+		}
+	})
+
+	t.Run("unexpected opcode", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		go func() {
+			_, _, _ = readTestFrame(c2)
+			_ = writeTestFrame(c2, OpPong, []byte(`{}`))
+		}()
+		client := &IPCClient{conn: c1}
+		if err := client.Handshake(DefaultClientID); err == nil || !strings.Contains(err.Error(), "unexpected opcode") {
+			t.Fatalf("Handshake(OpPong) = %v, want unexpected opcode", err)
+		}
+	})
+
+	t.Run("startReader dispatches onFrame", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+
+		gotFrame := make(chan string, 1)
+		client := &IPCClient{conn: c1}
+		client.SetOnFrame(func(op uint32, payload []byte) {
+			if op == OpFrame {
+				gotFrame <- string(payload)
+			}
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _, _ = readTestFrame(c2)
+			_ = writeTestFrame(c2, OpFrame, []byte(`{"evt":"READY"}`))
+			_ = writeTestFrame(c2, OpFrame, []byte(`{"evt":"HELLO"}`))
+			_ = c2.Close()
+		}()
+
+		if err := client.Handshake(DefaultClientID); err != nil {
+			t.Fatalf("Handshake: %v", err)
+		}
+		select {
+		case msg := <-gotFrame:
+			if msg != `{"evt":"HELLO"}` {
+				t.Errorf("onFrame payload = %q, want HELLO", msg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for onFrame callback")
+		}
+		<-done
+	})
+}
+
+func TestService_LifecycleErrorsAndEnsureConnected(t *testing.T) {
+	origDial := dialIPC
+	origMarshal := jsonMarshal
+	t.Cleanup(func() {
+		dialIPC = origDial
+		jsonMarshal = origMarshal
+	})
+
+	// Empty clientID falls back to DefaultClientID.
+	svc := NewService("")
+	if svc.clientID != DefaultClientID {
+		t.Fatalf("NewService('').clientID = %q, want %q", svc.clientID, DefaultClientID)
+	}
+	// Close when disconnected returns nil; subsequent Update is ignored.
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close(nil client): %v", err)
+	}
+	svc.Update(player.State{Track: &provider.Track{ID: "ignored", Title: "X"}})
+
+	// Dial failure -> sets lastConnErr -> second call hits reconnectCooldown.
+	svc = NewService(DefaultClientID)
+	var dialCalls int
+	dialIPC = func() (*IPCClient, error) {
+		dialCalls++
+		return nil, errors.New("dial failed")
+	}
+	svc.Update(player.State{Track: &provider.Track{ID: "t1", Title: "Song"}})
+	svc.Update(player.State{Track: &provider.Track{ID: "t2", Title: "Song2"}})
+	if dialCalls != 1 {
+		t.Fatalf("dialCalls = %d, want 1 (second should hit reconnectCooldown)", dialCalls)
+	}
+
+	// Handshake failure inside ensureConnected.
+	svc = NewService(DefaultClientID)
+	var logMu sync.Mutex
+	var logs []string
+	svc.SetLogger(func(m string) {
+		logMu.Lock()
+		logs = append(logs, m)
+		logMu.Unlock()
+	})
+	dialIPC = func() (*IPCClient, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer func() { _ = c2.Close() }()
+			_, _, _ = readTestFrame(c2)
+			_ = writeTestFrame(c2, OpClose, []byte(`{"message":"denied"}`))
+		}()
+		return &IPCClient{conn: c1}, nil
+	}
+	svc.Update(player.State{Track: &provider.Track{ID: "t1", Title: "Song"}})
+
+	// Successful ensureConnected + OnFrame (non-OpFrame, ERROR event, normal event),
+	// presence clear (nil track), marshal error, and write error.
+	svc = NewService(DefaultClientID)
+	errLogged := make(chan string, 2)
+	svc.SetLogger(func(m string) {
+		logMu.Lock()
+		logs = append(logs, m)
+		logMu.Unlock()
+		if strings.Contains(m, "SET_ACTIVITY error") {
+			errLogged <- m
+		}
+	})
+
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		defer func() { _ = c2.Close() }()
+		// 1. Handshake
+		if _, _, err := readTestFrame(c2); err != nil {
+			return
+		}
+		_ = writeTestFrame(c2, OpFrame, []byte(`{"cmd":"DISPATCH","evt":"READY"}`))
+		// 2. First SET_ACTIVITY (playing)
+		if _, _, err := readTestFrame(c2); err != nil {
+			return
+		}
+		// Send a non-OpFrame frame (ignored by OnFrame) + an ERROR frame.
+		_ = writeTestFrame(c2, OpPong, []byte(`{}`))
+		_ = writeTestFrame(c2, OpFrame, []byte(`{"cmd":"SET_ACTIVITY","evt":"ERROR","data":{"code":4000,"message":"bad\u001bact"}}`))
+		// 3. Presence cleared (Track == nil)
+		if _, _, err := readTestFrame(c2); err != nil {
+			return
+		}
+	}()
+
+	dialIPC = func() (*IPCClient, error) {
+		return &IPCClient{conn: c1}, nil
+	}
+	svc.Update(player.State{
+		Track:   &provider.Track{ID: "t1", Title: "Track One", Artist: "Artist"},
+		Playing: true,
+	})
+	select {
+	case msg := <-errLogged:
+		if !strings.Contains(msg, "4000") {
+			t.Errorf("logged error = %q, want code 4000", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ERROR frame log")
+	}
+
+	// Presence cleared branch (act == nil).
+	svc.Update(player.State{Track: nil})
+	<-serverDone
+
+	// Marshal error branch in Update.
+	svc.client = &IPCClient{conn: &failWriteConn{failOnCall: 99}}
+	jsonMarshal = func(any) ([]byte, error) { return nil, errors.New("marshal fail") }
+	svc.Update(player.State{Track: &provider.Track{ID: "t-marshal", Title: "M"}, Playing: true})
+	jsonMarshal = origMarshal
+
+	// WriteFrame error branch in Update.
+	svc.client = &IPCClient{conn: &failWriteConn{failOnCall: 1}}
+	svc.Update(player.State{Track: &provider.Track{ID: "t-write", Title: "W"}, Playing: true})
+	if svc.client != nil {
+		t.Error("expected svc.client to be cleared on WriteFrame error")
+	}
+}
+
+type mockSubscriber struct {
+	ch chan player.State
+}
+
+func (m mockSubscriber) Subscribe() <-chan player.State { return m.ch }
+
+func TestService_Start(t *testing.T) {
+	origDial := dialIPC
+	t.Cleanup(func() { dialIPC = origDial })
+
+	path, frames := mockDiscordServer(t)
+	dialIPC = func() (*IPCClient, error) {
+		conn, err := dialIPCPath(path)
+		if err != nil {
+			return nil, err
+		}
+		return &IPCClient{conn: conn}, nil
+	}
+
+	sub := mockSubscriber{ch: make(chan player.State, 1)}
+	var logMu sync.Mutex
+	var logs []string
+	svc := Start(DefaultClientID, sub, func(m string) {
+		logMu.Lock()
+		logs = append(logs, m)
+		logMu.Unlock()
+	})
+
+	sub.ch <- player.State{
+		Track:   &provider.Track{ID: "start-1", Title: "Started", Artist: "Tester"},
+		Playing: true,
+	}
+
+	// Wait for handshake + SET_ACTIVITY frames.
+	expectHandshake(t, frames)
+	select {
+	case <-frames:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Start activity frame")
+	}
+
+	// Close subscriber channel and wait for Start goroutine to call svc.Close().
+	close(sub.ch)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.mu.Lock()
+		closed := svc.closed
+		svc.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Start goroutine to close service")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Drain remaining clear-activity frame until server closes frames channel.
+	for range frames {
+	}
 }

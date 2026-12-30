@@ -35,12 +35,16 @@ type darwinAudioSink struct {
 	onStreamStart func(string)
 }
 
+var darwinCreateSink = func(userData uintptr) unsafe.Pointer {
+	return unsafe.Pointer(C.vibez_create_darwin_sink(C.uintptr_t(userData)))
+}
+
 func newAudioSink() (audioSink, error) {
 	s := &darwinAudioSink{}
 	h := cgo.NewHandle(s)
 	s.cgoH = h
 
-	playerHandle := C.vibez_create_darwin_sink(C.uintptr_t(h))
+	playerHandle := C.vibez_darwinsink_t(darwinCreateSink(uintptr(h)))
 	if playerHandle == nil {
 		h.Delete()
 		return nil, errors.New("failed to create Darwin audio sink")

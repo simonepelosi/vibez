@@ -33,6 +33,8 @@ import (
 	"github.com/simone-vibes/vibez/internal/vibe"
 )
 
+var openURL = openurl.Open
+
 // ── Modal modes (vim-inspired) ────────────────────────────────────────────
 
 type viewMode int
@@ -2359,7 +2361,7 @@ func (m *Model) executeCommand(cmd string) tea.Cmd {
 		m.errMsg = "✓ Opening donation link..."
 		m.errExpiry = time.Now().Add(5 * time.Second)
 		return func() tea.Msg {
-			_ = openurl.Open("https://ko-fi.com/pelpsi")
+			_ = openURL("https://ko-fi.com/pelpsi")
 			return nil
 		}
 	case cmd == "debug-logs":
@@ -4734,13 +4736,8 @@ func (m *Model) playNextFromCmd(label string, tracks []provider.Track, ids []str
 		return m.setQueueCmd(tracks, ids, c)
 	}
 
-	if insertIdx > origLen {
-		insertIdx = origLen
-	}
-
 	// The slices below can share memory with the queue, which later keys change.
 	added, addedIDs := slices.Clone(tracks), slices.Clone(ids)
-
 	// Insert locally
 	m.queueTracks = append(m.queueTracks[:insertIdx], append(tracks, m.queueTracks[insertIdx:]...)...)
 	m.queueIDs = append(m.queueIDs[:insertIdx], append(ids, m.queueIDs[insertIdx:]...)...)
@@ -5057,9 +5054,6 @@ func (m *Model) searchLines(contentW, h int) []string {
 
 	listLines := toLines(listView, listH)
 	result := append([]string{inputLine, sep}, listLines...)
-	for len(result) < h {
-		result = append(result, "")
-	}
 	return result[:h]
 }
 

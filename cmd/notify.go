@@ -8,6 +8,12 @@ import (
 
 var desktopNotifications bool
 
+var notifyStart = func(player interface {
+	Subscribe() <-chan playerpkg.State
+}, opts notify.Options) closer {
+	return notify.Start(player, opts)
+}
+
 // startDesktopNotifications starts standalone OS track-change toast
 // notifications when opted in via --notifications or "desktop_notifications": true.
 func startDesktopNotifications(cfg *config.Config, player interface {
@@ -16,7 +22,7 @@ func startDesktopNotifications(cfg *config.Config, player interface {
 	if !desktopNotifications && !cfg.DesktopNotificationsEnabled() {
 		return func() {}
 	}
-	svc := notify.Start(player, notify.Options{
+	svc := notifyStart(player, notify.Options{
 		IconPath: iconPath,
 		Log:      debugLog,
 	})

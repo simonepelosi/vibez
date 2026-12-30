@@ -19,11 +19,39 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var procGetNamedPipeServerProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeServerProcessId")
+var (
+	procGetNamedPipeServerProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeServerProcessId")
+	winGetCurrentTokenUser          = func(tok windows.Token) (*windows.Tokenuser, error) { return tok.GetTokenUser() }
+	winUserCacheDir                 = os.UserCacheDir
+	winListenPipe                   = winio.ListenPipe
+	winDialPipeContext              = winio.DialPipeContext
+	winVerifyPipePeerSID            = verifyPipePeerSID
+	winGetSecurityInfoOwner         = func(handle windows.Handle) (*windows.SID, error) {
+		sd, err := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			return nil, err
+		}
+		owner, _, err := sd.Owner()
+		return owner, err
+	}
+	winGetPipeServerPID = func(handle windows.Handle) (uint32, error) {
+		var serverPID uint32
+		//nolint:gosec // G103: Win32 GetNamedPipeServerProcessId writes a uint32 PID into serverPID
+		r1, _, callErr := procGetNamedPipeServerProcessId.Call(uintptr(handle), uintptr(unsafe.Pointer(&serverPID)))
+		if r1 == 0 || serverPID == 0 {
+			return 0, callErr
+		}
+		return serverPID, nil
+	}
+	winOpenProcess         = windows.OpenProcess
+	winOpenProcessToken    = windows.OpenProcessToken
+	winGetProcessTokenUser = func(tok windows.Token) (*windows.Tokenuser, error) { return tok.GetTokenUser() }
+	winGetTokenInformation = windows.GetTokenInformation
+)
 
 func currentUserSID() (*windows.SID, string, error) {
 	tok := windows.GetCurrentProcessToken()
-	usr, err := tok.GetTokenUser()
+	usr, err := winGetCurrentTokenUser(tok)
 	if err != nil || usr == nil || usr.User.Sid == nil {
 		return nil, "", errors.New("ipc: failed to query current Windows user SID")
 	}
@@ -41,7 +69,7 @@ func DefaultEndpoint() (string, error) {
 }
 
 func tokenPathForEndpoint(endpoint string) (string, error) {
-	base, err := os.UserCacheDir()
+	base, err := winUserCacheDir()
 	if err != nil || strings.TrimSpace(base) == "" {
 		return "", errors.New("ipc: cannot determine Windows user cache directory")
 	}
@@ -64,7 +92,7 @@ func listenLocal(endpoint string) (net.Listener, error) {
 		InputBufferSize:    64 << 10,
 		OutputBufferSize:   64 << 10,
 	}
-	ln, err := winio.ListenPipe(endpoint, cfg)
+	ln, err := winListenPipe(endpoint, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("listen pipe %s: %w", endpoint, err)
 	}
@@ -77,11 +105,11 @@ func dialLocal(ctx context.Context, endpoint string) (net.Conn, error) {
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, ipcDialTimeout)
 	defer cancel()
-	conn, err := winio.DialPipeContext(dialCtx, endpoint)
+	conn, err := winDialPipeContext(dialCtx, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyPipePeerSID(conn); err != nil {
+	if err := winVerifyPipePeerSID(conn); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -105,38 +133,36 @@ func verifyPipePeerSID(conn net.Conn) error {
 	}
 
 	curTok := windows.GetCurrentProcessToken()
-	curUser, err := curTok.GetTokenUser()
+	curUser, err := winGetCurrentTokenUser(curTok)
 	if err != nil || curUser == nil || curUser.User.Sid == nil {
 		return errors.New("ipc failed to read current user SID")
 	}
 
-	sd, err := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	owner, err := winGetSecurityInfoOwner(handle)
 	if err != nil {
 		return fmt.Errorf("ipc pipe owner query: %w", err)
 	}
-	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || (!owner.Equals(curUser.User.Sid) && !tokenOwnerMatches(curTok, owner)) {
+	if owner == nil || (!owner.Equals(curUser.User.Sid) && !tokenOwnerMatches(curTok, owner)) {
 		return errors.New("ipc pipe owner SID mismatch")
 	}
 
-	var serverPID uint32
-	//nolint:gosec // G103: Win32 GetNamedPipeServerProcessId writes a uint32 PID into serverPID
-	if r1, _, callErr := procGetNamedPipeServerProcessId.Call(uintptr(handle), uintptr(unsafe.Pointer(&serverPID))); r1 == 0 || serverPID == 0 {
+	serverPID, callErr := winGetPipeServerPID(handle)
+	if callErr != nil {
 		return fmt.Errorf("ipc pipe server PID query: %w", callErr)
 	}
-	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, serverPID)
+	proc, err := winOpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, serverPID)
 	if err != nil {
 		return fmt.Errorf("ipc pipe server open process: %w", err)
 	}
 	defer func() { _ = windows.CloseHandle(proc) }()
 
 	var procToken windows.Token
-	if err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &procToken); err != nil {
+	if err := winOpenProcessToken(proc, windows.TOKEN_QUERY, &procToken); err != nil {
 		return fmt.Errorf("ipc pipe server token query: %w", err)
 	}
 	defer func() { _ = procToken.Close() }()
 
-	peerUser, err := procToken.GetTokenUser()
+	peerUser, err := winGetProcessTokenUser(procToken)
 	if err != nil || peerUser == nil || peerUser.User.Sid == nil || !peerUser.User.Sid.Equals(curUser.User.Sid) {
 		return errors.New("ipc pipe server user SID mismatch")
 	}
@@ -149,12 +175,12 @@ type winTokenOwner struct {
 
 func tokenOwnerMatches(tok windows.Token, owner *windows.SID) bool {
 	var needed uint32
-	err := windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	err := winGetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
 	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || needed < uint32(unsafe.Sizeof(winTokenOwner{})) {
 		return false
 	}
 	buf := make([]byte, needed)
-	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], needed, &needed); err != nil {
+	if err := winGetTokenInformation(tok, windows.TokenOwner, &buf[0], needed, &needed); err != nil {
 		return false
 	}
 	//nolint:gosec // G103: Win32 TOKEN_OWNER struct populated in buf by GetTokenInformation

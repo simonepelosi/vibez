@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify } from "node:crypto";
 
-import worker, { signToken, timingSafeEqual, TOKEN_TTL_SECONDS } from "../src/index.js";
+import worker, { resetCache, signToken, timingSafeEqual, TOKEN_TTL_SECONDS } from "../src/index.js";
 
 function makeEnv(overrides = {}) {
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -97,18 +97,65 @@ test("only GET /v1/token is served", async () => {
 });
 
 test("a bad key yields a generic 503 and leaks nothing", async () => {
+  resetCache();
   const { env } = makeEnv({ APPLE_PRIVATE_KEY: "not a key" });
-  // The module caches a signed token per isolate; import a fresh copy so an
-  // earlier test's cached token cannot mask the bad key.
-  const fresh = await import(`../src/index.js?bad=${Date.now()}`);
-  const res = await fresh.default.fetch(req({ "x-vibez-client": "client-key" }), env);
+  const res = await worker.fetch(req({ "x-vibez-client": "client-key" }), env);
   assert.equal(res.status, 503);
   assert.deepEqual(await res.json(), { error: "token unavailable" });
 });
 
-test("timingSafeEqual handles equal, mismatched-length, and prefix strings accurately", () => {
+test("reuses cached token within reuse window and refreshes after expiry", async () => {
+  resetCache();
+  const { env } = makeEnv();
+  const res1 = await worker.fetch(req({ "x-vibez-client": "client-key" }), env);
+  assert.equal(res1.status, 200);
+  const body1 = await res1.json();
+
+  const res2 = await worker.fetch(req({ "x-vibez-client": "client-key" }), env);
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.token, body1.token);
+
+  const origNow = Date.now;
+  try {
+    Date.now = () => origNow() + 2 * 60 * 60 * 1000;
+    const res3 = await worker.fetch(req({ "x-vibez-client": "client-key" }), env);
+    assert.equal(res3.status, 200);
+    const body3 = await res3.json();
+    assert.notEqual(body3.token, body1.token);
+  } finally {
+    Date.now = origNow;
+    resetCache();
+  }
+});
+
+test("rate limits with unknown key when cf-connecting-ip is absent", async () => {
+  resetCache();
+  const keys = [];
+  const { env } = makeEnv({
+    RATE_LIMITER: { limit: async ({ key }) => (keys.push(key), { success: true }) },
+  });
+  await worker.fetch(req({ "x-vibez-client": "client-key" }), env);
+  assert.deepEqual(keys, ["unknown"]);
+});
+
+test("signToken uses Date.now when now is omitted", async () => {
+  const { pem } = makeEnv();
+  const { token, exp } = await signToken({
+    keyId: "ABC123DEFG",
+    teamId: "TEAM123456",
+    privateKeyPem: pem,
+  });
+  assert.equal(token.split(".").length, 3);
+  assert.ok(exp > Math.floor(Date.now() / 1000));
+});
+
+test("timingSafeEqual handles equal, mismatched-length, nullish, and prefix strings accurately", () => {
   assert.equal(timingSafeEqual("secret-token", "secret-token"), true);
   assert.equal(timingSafeEqual("", ""), true);
+  assert.equal(timingSafeEqual(null, undefined), true);
+  assert.equal(timingSafeEqual(null, "a"), false);
+  assert.equal(timingSafeEqual("a", undefined), false);
   assert.equal(timingSafeEqual("secret", "secret-longer"), false);
   assert.equal(timingSafeEqual("secret-longer", "secret"), false);
   assert.equal(timingSafeEqual("secret-token", "secret-tokeN"), false);

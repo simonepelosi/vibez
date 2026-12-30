@@ -153,6 +153,8 @@ func retryAfterDelay(hdr string) (time.Duration, bool) {
 	return defaultRetryAfterDelay, true
 }
 
+var randRead = rand.Read
+
 // addRetryJitter adds up to 30% positive jitter to base, per LRCLIB's
 // rate-limiting guidance, so throttled clients do not retry in lockstep.
 func addRetryJitter(base time.Duration) time.Duration {
@@ -160,7 +162,7 @@ func addRetryJitter(base time.Duration) time.Duration {
 		return base
 	}
 	var b [1]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if _, err := randRead(b[:]); err != nil {
 		return base
 	}
 	jitter := (base * 30 * time.Duration(b[0])) / (100 * 255)
@@ -314,16 +316,16 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func (c *Client) validatedBaseURL() (string, error) {
+func (c *Client) validatedBaseURL() (*url.URL, error) {
 	base := c.base()
 	u, err := url.Parse(base)
 	if err != nil || u.Hostname() == "" || u.User != nil {
-		return "", fmt.Errorf("lrclib: invalid base URL")
+		return nil, fmt.Errorf("lrclib: invalid base URL")
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
-		return "", fmt.Errorf("lrclib: refusing non-https base URL")
+		return nil, fmt.Errorf("lrclib: refusing non-https base URL")
 	}
-	return base, nil
+	return u, nil
 }
 
 type lrclibTrack struct {
@@ -395,14 +397,11 @@ func (c *Client) base() string {
 }
 
 func (c *Client) fetchExact(ctx context.Context, artist, title, album string, duration time.Duration) (*Result, error) {
-	base, err := c.validatedBaseURL()
+	u, err := c.validatedBaseURL()
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(base + "/api/get")
-	if err != nil {
-		return nil, err
-	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/get"
 	q := u.Query()
 	q.Set("artist_name", artist)
 	q.Set("track_name", title)
@@ -437,12 +436,12 @@ func (c *Client) fetchExact(ctx context.Context, artist, title, album string, du
 }
 
 func (c *Client) fetchByID(ctx context.Context, id int64) (*Result, error) {
-	base, err := c.validatedBaseURL()
+	u, err := c.validatedBaseURL()
 	if err != nil {
 		return nil, err
 	}
-	endpoint := base + "/api/get/" + strconv.FormatInt(id, 10)
-	resp, err := c.doRequest(ctx, endpoint)
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/get/" + strconv.FormatInt(id, 10)
+	resp, err := c.doRequest(ctx, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -495,14 +494,11 @@ func (c *Client) fetchSearch(ctx context.Context, artist, title string, duration
 }
 
 func (c *Client) fetchSearchV2(ctx context.Context, cleanedArtist, cleanedTitle string, duration time.Duration) (*Result, error) {
-	base, err := c.validatedBaseURL()
+	u, err := c.validatedBaseURL()
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(base + "/api/v2/search")
-	if err != nil {
-		return nil, err
-	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v2/search"
 	u.RawQuery = buildSearchQuery(cleanedArtist, cleanedTitle).Encode()
 
 	resp, err := c.doRequest(ctx, u.String())
@@ -538,14 +534,11 @@ func (c *Client) fetchSearchV2(ctx context.Context, cleanedArtist, cleanedTitle 
 }
 
 func (c *Client) fetchSearchV1(ctx context.Context, cleanedArtist, cleanedTitle string, duration time.Duration) (*Result, error) {
-	base, err := c.validatedBaseURL()
+	u, err := c.validatedBaseURL()
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(base + "/api/search")
-	if err != nil {
-		return nil, err
-	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/search"
 	u.RawQuery = buildSearchQuery(cleanedArtist, cleanedTitle).Encode()
 
 	resp, err := c.doRequest(ctx, u.String())

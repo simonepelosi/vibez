@@ -61,15 +61,30 @@ type trackStream struct {
 }
 
 const (
-	maxHLSPlaylistBytes = 4 << 20  // 4 MiB cap on HLS media playlist
 	maxInitSegmentBytes = 4 << 20  // 4 MiB cap on MP4 init segment
 	maxMediaSegmentSize = 64 << 20 // 64 MiB cap on a single HLS media segment
 	maxRawUploadSize    = 2 << 30  // 2 GiB ceiling on a non-seekable whole-file upload
-	maxHLSSegments      = 20000    // bounded segment count per playlist (~55h at 10s/segment)
 	maxRetainedStreams  = 3
 	maxStreamAge        = 30 * time.Minute
 	maxPooledSegBufSize = 2 << 20 // 2 MiB cap for pooled raw/AAC segment buffers
 )
+
+var (
+	maxHLSPlaylistBytes       = 4 << 20 // 4 MiB cap on HLS media playlist
+	maxHLSSegments            = 20000   // bounded segment count per playlist (~55h at 10s/segment)
+	streamListenLoopback      = net.Listen
+	streamRandRead            = rand.Read
+	streamNewRequestWithCtx   = http.NewRequestWithContext
+	streamValidateUpstreamURL = license.ValidateUpstreamURL
+)
+
+type cdmRunner interface {
+	SetServerCertificate(cert []byte) error
+	GenerateChallenge(kid []byte) ([]byte, string, error)
+	UpdateSession(sessionID string, license []byte) error
+	CloseSession(sessionID string) error
+	DecryptBatch(scratch *cdm.DecryptScratch, keyID []byte, samples []cdm.BatchSample) ([][]byte, error)
+}
 
 // streamStallTimeout bounds how long streamRawUpload waits for upstream
 // response headers or the next body chunk. It is disarmed while writing to the
@@ -85,7 +100,7 @@ type cdmBatchScratch struct {
 
 // StreamServer manages local HTTP streaming for decrypted Apple Music tracks.
 type StreamServer struct {
-	cdmEngine  *cdm.CDM
+	cdmEngine  cdmRunner
 	licClient  *license.Client
 	httpClient *http.Client
 	listener   net.Listener
@@ -126,16 +141,24 @@ func (lw logWriter) Write(b []byte) (int, error) {
 
 // NewStreamServer creates and starts a local loopback HTTP server.
 func NewStreamServer(cdmEngine *cdm.CDM, licClient *license.Client) (*StreamServer, error) {
+	var runner cdmRunner
+	if cdmEngine != nil {
+		runner = cdmEngine
+	}
+	return newStreamServerWithCDM(runner, licClient)
+}
+
+func newStreamServerWithCDM(runner cdmRunner, licClient *license.Client) (*StreamServer, error) {
 	if licClient == nil {
 		return nil, errors.New("license client is required")
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := streamListenLoopback("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("failed to bind loopback stream listener: %w", err)
 	}
 
 	tokenBytes := make([]byte, 16)
-	if _, err := rand.Read(tokenBytes); err != nil {
+	if _, err := streamRandRead(tokenBytes); err != nil {
 		_ = ln.Close()
 		return nil, fmt.Errorf("failed to generate stream auth token: %w", err)
 	}
@@ -145,7 +168,7 @@ func NewStreamServer(cdmEngine *cdm.CDM, licClient *license.Client) (*StreamServ
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	port := ln.Addr().(*net.TCPAddr).Port
 	s := &StreamServer{
-		cdmEngine:   cdmEngine,
+		cdmEngine:   runner,
 		licClient:   licClient,
 		httpClient:  licClient.HTTPClient(),
 		listener:    ln,
@@ -274,7 +297,7 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 	s.mu.Unlock()
 
 	// 3. Download HLS playlist
-	hlsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, info.HLSPlaylistURL, nil)
+	hlsReq, err := streamNewRequestWithCtx(ctx, http.MethodGet, info.HLSPlaylistURL, nil)
 	if err != nil {
 		return "", 0, err
 	}
@@ -288,7 +311,7 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 		return "", 0, fmt.Errorf("fetch playlist status %d: %s", hlsResp.StatusCode, hlsResp.Status)
 	}
 
-	playlistBytes, err := io.ReadAll(io.LimitReader(hlsResp.Body, maxHLSPlaylistBytes+1))
+	playlistBytes, err := io.ReadAll(io.LimitReader(hlsResp.Body, int64(maxHLSPlaylistBytes)+1))
 	if err != nil {
 		return "", 0, fmt.Errorf("read playlist: %w", err)
 	}
@@ -339,7 +362,7 @@ func (s *StreamServer) PrepareTrack(ctx context.Context, trackID string, prefer2
 
 	// 6. Base URI & Init segment
 	baseURI := info.HLSPlaylistURL
-	if err := license.ValidateUpstreamURL(baseURI); err != nil {
+	if err := streamValidateUpstreamURL(baseURI); err != nil {
 		return "", 0, fmt.Errorf("invalid playlist base URL: %w", err)
 	}
 	if lastSlash := strings.LastIndex(baseURI, "/"); lastSlash != -1 {
@@ -409,16 +432,13 @@ func (s *StreamServer) prepareRawTrack(ctx context.Context, libraryID string) (s
 	if err != nil {
 		return "", 0, fmt.Errorf("fetch playback info: %w", err)
 	}
-	if err := license.ValidateUpstreamURL(assetURL); err != nil {
+	if err := streamValidateUpstreamURL(assetURL); err != nil {
 		return "", 0, fmt.Errorf("invalid library asset URL: %w", err)
 	}
 
 	head, size, err := fetchRawHeadWithClient(ctx, s.upstreamClient(), assetURL)
 	if err != nil {
 		return "", 0, fmt.Errorf("fetch upload: %w", err)
-	}
-	if size > maxRawUploadSize {
-		return "", 0, fmt.Errorf("upload exceeds maximum size (%d bytes)", maxRawUploadSize)
 	}
 	format, ok := sniffRawFormat(head, size)
 	if !ok {
@@ -463,7 +483,7 @@ func fetchRawHeadWithClient(ctx context.Context, client *http.Client, assetURL s
 	if err := license.ValidateUpstreamURL(assetURL); err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	req, err := streamNewRequestWithCtx(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -654,13 +674,14 @@ func (s *StreamServer) SeekTarget(streamID string, target time.Duration) (int, t
 	}
 	targetSec := target.Seconds()
 	var acc float64
-	for i, seg := range st.segments {
-		if acc+seg.duration > targetSec || i == len(st.segments)-1 {
+	last := len(st.segments) - 1
+	for i := range last {
+		if acc+st.segments[i].duration > targetSec {
 			return i, time.Duration(acc * float64(time.Second)), true
 		}
-		acc += seg.duration
+		acc += st.segments[i].duration
 	}
-	return 0, 0, true
+	return last, time.Duration(acc * float64(time.Second)), true
 }
 
 func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -788,9 +809,6 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	// instead of buffering up to maxRawUploadSize on heap.
 	if st.raw && !st.rawFormat.seekable && len(st.segments) == 1 && startSeg == 0 {
 		if stage, err := s.streamRawUpload(ctx, client, st, st.segments[0], w, flusher); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
 			fail(0, stage, err)
 		}
 		return
@@ -853,9 +871,6 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		if res.err != nil {
 			s.putAACBuf(res.pooledAAC)
-			if ctx.Err() != nil {
-				return
-			}
 			fail(i, res.stage, res.err)
 			return
 		}
@@ -952,7 +967,7 @@ func (s *StreamServer) streamRawUpload(
 		reqCtx, cancelReq := context.WithCancel(ctx)
 		stallTimer := time.AfterFunc(streamStallTimeout, cancelReq)
 
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, segURL, nil)
+		req, reqErr := streamNewRequestWithCtx(reqCtx, http.MethodGet, segURL, nil)
 		if reqErr != nil {
 			stallTimer.Stop()
 			cancelReq()
@@ -1215,7 +1230,7 @@ func fetchSegmentWithRetryInto(ctx context.Context, client *http.Client, segURL 
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, segURL, nil)
+		req, err := streamNewRequestWithCtx(ctx, http.MethodGet, segURL, nil)
 		if err != nil {
 			return nil, "build request", err
 		}

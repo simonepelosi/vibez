@@ -287,10 +287,10 @@ func parseVorbisCommentStream(rs io.ReadSeeker, blockStart, blockLen int64, meta
 // validateBase64PictureBounds validates a base64-encoded FLAC PICTURE block
 // header via streaming base64 decoding without allocating the image payload.
 func validateBase64PictureBounds(r io.Reader, encodedLen int64) error {
-	if encodedLen > int64(base64.StdEncoding.EncodedLen(maxTagBlockBytes)) {
+	if encodedLen > maxVorbisPicBase64Bytes {
 		return errors.New("vorbis picture base64 exceeds memory bounds")
 	}
-	maxDecoded := int64(base64.StdEncoding.DecodedLen(int(encodedLen))) //nolint:gosec // G115: bounded by EncodedLen(maxTagBlockBytes)
+	maxDecoded := int64(base64.StdEncoding.DecodedLen(int(encodedLen))) //nolint:gosec // G115: bounded by maxVorbisPicBase64Bytes
 	dec := base64.NewDecoder(base64.StdEncoding, r)
 	return validatePictureBlockReader(dec, maxDecoded)
 }

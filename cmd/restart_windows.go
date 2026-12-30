@@ -7,6 +7,12 @@ import (
 	"os/signal"
 )
 
+var (
+	restartExit  = os.Exit
+	restartStart = func(cmd *exec.Cmd) error { return cmd.Start() }
+	restartWait  = func(cmd *exec.Cmd) error { return cmd.Wait() }
+)
+
 // restartProcess hands this process over to exe, the binary an update just
 // installed. Windows has no exec, so exe starts as a child with this process's
 // arguments, environment, working directory and standard handles, and this
@@ -23,7 +29,7 @@ func restartProcess(exe string) error {
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	}
-	if err := child.Start(); err != nil {
+	if err := restartStart(child); err != nil {
 		return err
 	}
 	// Ctrl+C and Ctrl+Break go to every process on the console. The child
@@ -32,13 +38,13 @@ func restartProcess(exe string) error {
 	// so unlike an ignore flag nothing about it is inherited and the child
 	// still gets both.
 	signal.Notify(make(chan os.Signal, 1), os.Interrupt)
-	err := child.Wait()
+	err := restartWait(child)
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		os.Exit(0)
+		restartExit(0)
 	case errors.As(err, &exitErr):
-		os.Exit(exitErr.ExitCode())
+		restartExit(exitErr.ExitCode())
 	}
 	return err
 }

@@ -62,7 +62,7 @@ type preparedNext struct {
 type Player struct {
 	cfg          *config.Config
 	provider     *apple.AppleProvider
-	cdmEngine    *cdm.CDM
+	cdmEngine    playerCDM
 	licClient    *license.Client
 	streamer     *StreamServer
 	sink         audioSink
@@ -114,6 +114,24 @@ type Player struct {
 	bgWg               sync.WaitGroup
 }
 
+type playerCDM interface {
+	cdmRunner
+	Close() error
+}
+
+var (
+	playerEnsureCDM       = EnsureCDM
+	playerNewCDM          = func(path string) (playerCDM, error) { return cdm.New(path) }
+	playerNewStreamServer = newStreamServerWithCDM
+	playerNewAudioSink    = newAudioSink
+	playerFilepathAbs     = filepath.Abs
+	playerSeekTarget      = func(s *StreamServer, streamID string, pos time.Duration) (int, time.Duration, bool) {
+		return s.SeekTarget(streamID, pos)
+	}
+	defaultPositionPollInterval  = 500 * time.Millisecond
+	highFreqPositionPollInterval = 250 * time.Millisecond
+)
+
 const maxEquivIDCache = 4096
 
 // ResetSessionExpired re-arms OnSessionExpired and drops storefront-specific
@@ -135,10 +153,8 @@ func (p *Player) storeEquivID(oldID, newID string) {
 		p.equivIDs.Clear()
 		p.equivIDCount.Store(0)
 	}
-	if _, loaded := p.equivIDs.LoadOrStore(oldID, newID); !loaded {
+	if _, loaded := p.equivIDs.Swap(oldID, newID); !loaded {
 		p.equivIDCount.Add(1)
-	} else {
-		p.equivIDs.Store(oldID, newID)
 	}
 }
 
@@ -208,7 +224,7 @@ func backfillEquivalent(ctx context.Context, prov *apple.AppleProvider, t provid
 }
 
 func localFileURI(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
+	if abs, err := playerFilepathAbs(path); err == nil {
 		path = abs
 	}
 	slashed := filepath.ToSlash(path)
@@ -237,24 +253,24 @@ func (p *Player) sinkPosition() (pos time.Duration, ok bool) {
 
 // New creates a ready browserless Player.
 func New(cfg *config.Config, prov *apple.AppleProvider, progress ...func(string)) (*Player, error) {
-	cdmPath, err := EnsureCDM(progress...)
+	cdmPath, err := playerEnsureCDM(progress...)
 	if err != nil {
 		return nil, fmt.Errorf("browserless cdm: %w", err)
 	}
 
-	cdmEngine, err := cdm.New(cdmPath)
+	cdmEngine, err := playerNewCDM(cdmPath)
 	if err != nil {
 		return nil, fmt.Errorf("browserless init cdm: %w", err)
 	}
 
 	licClient := license.NewClient(cfg)
-	streamer, err := NewStreamServer(cdmEngine, licClient)
+	streamer, err := playerNewStreamServer(cdmEngine, licClient)
 	if err != nil {
 		_ = cdmEngine.Close()
 		return nil, fmt.Errorf("browserless stream server: %w", err)
 	}
 
-	sink, err := newAudioSink()
+	sink, err := playerNewAudioSink()
 	if err != nil {
 		_ = streamer.Close()
 		_ = cdmEngine.Close()
@@ -483,11 +499,6 @@ func (p *Player) signalPoll() {
 	default:
 	}
 }
-
-const (
-	defaultPositionPollInterval  = 500 * time.Millisecond
-	highFreqPositionPollInterval = 250 * time.Millisecond
-)
 
 // SetHighFreqPosition switches position polling between the 250ms cadence
 // (used when synced lyrics are visible) and the 500ms default cadence.
@@ -983,8 +994,7 @@ func (p *Player) afterUnavailableLocked(unavailable map[string]bool) (provider.T
 // turned on, or a new repeat-all pass), and it crosses at most one pass
 // boundary, so a queue where every track fails stops. Requires p.mu held.
 func (p *Player) shuffleAvailableLocked(unavailable map[string]bool) (int, bool) {
-	newPass := false
-	for range len(p.queue) + 1 {
+	for pass := 0; ; pass++ {
 		if p.shufflePlayed == nil {
 			p.shufflePlayed = make(map[string]bool)
 		}
@@ -995,20 +1005,14 @@ func (p *Player) shuffleAvailableLocked(unavailable map[string]bool) (int, bool)
 		if !ok {
 			return 0, false
 		}
-		if p.shuffleNewPass {
-			if newPass {
-				return 0, false
-			}
-			newPass = true
-			p.resetShuffleLocked()
-			continue
-		}
-		if !unavailable[p.queue[idx].ID] {
+		if !p.shuffleNewPass {
 			return idx, true
 		}
-		p.shuffleNextID = ""
+		if pass == 1 {
+			return 0, false
+		}
+		p.resetShuffleLocked()
 	}
-	return 0, false
 }
 
 func (p *Player) playTrack(t provider.Track) {
@@ -1607,28 +1611,24 @@ func (p *Player) Seek(position time.Duration) error {
 		p.bcast.Send(s)
 		return nil
 	}
-	p.mu.Unlock()
-
 	if streamID == "" || streamURL == "" || streamer == nil {
 		if strings.HasPrefix(streamURL, "file://") {
-			p.mu.Lock()
-			if !p.closed && p.curStreamURL == streamURL {
-				p.seekOffset = 0
-				p.ended = false
-				p.state.Position = position
-				s := p.state
-				p.mu.Unlock()
-				p.withSink(func(sk audioSink) { sk.Seek(position) })
-				p.bcast.Send(s)
-				return nil
-			}
+			p.seekOffset = 0
+			p.ended = false
+			p.state.Position = position
+			s := p.state
 			p.mu.Unlock()
+			p.withSink(func(sk audioSink) { sk.Seek(position) })
+			p.bcast.Send(s)
+			return nil
 		}
+		p.mu.Unlock()
 		p.withSink(func(sk audioSink) { sk.Seek(position) })
 		return nil
 	}
+	p.mu.Unlock()
 
-	startSeg, segOffset, ok := streamer.SeekTarget(streamID, position)
+	startSeg, segOffset, ok := playerSeekTarget(streamer, streamID, position)
 	if !ok {
 		return nil
 	}
@@ -2001,9 +2001,6 @@ func (p *Player) RemoveFromQueue(idx int) error {
 			p.state.Loading = false
 			p.state.Position = 0
 			p.withSink(func(sk audioSink) { sk.Stop() })
-			if p.idx >= len(p.queue) && len(p.queue) > 0 {
-				p.idx = len(p.queue) - 1
-			}
 		case idx < p.idx:
 			p.idx--
 		}

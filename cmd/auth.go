@@ -9,6 +9,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var (
+	authLogin                 = auth.Login
+	authLogout                = auth.Logout
+	authResolveDeveloperToken = auth.ResolveDeveloperToken
+	authCheckTokens           = auth.CheckTokens
+)
+
 var authCmd = &cobra.Command{
 	Use:   "auth",
 	Short: "Manage authentication",
@@ -22,7 +29,7 @@ var authLoginCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("loading config: %w", err)
 		}
-		return auth.Login(cfg)
+		return authLogin(cfg)
 	},
 }
 
@@ -34,7 +41,7 @@ var authLogoutCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("loading config: %w", err)
 		}
-		return auth.Logout(cfg)
+		return authLogout(cfg)
 	},
 }
 
@@ -46,7 +53,7 @@ var authStatusCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("loading config: %w", err)
 		}
-		_ = auth.ResolveDeveloperToken(cfg)
+		_ = authResolveDeveloperToken(cfg)
 		devTok, usrTok := cfg.GetAppleTokens()
 		if exp, ok := auth.DeveloperTokenExpiry(devTok); ok {
 			if rem := time.Until(exp).Round(time.Minute); rem > 0 {
@@ -59,7 +66,7 @@ var authStatusCmd = &cobra.Command{
 			fmt.Println("Not authenticated.")
 			return nil
 		}
-		status, sf := auth.CheckTokens(devTok, usrTok)
+		status, sf := authCheckTokens(devTok, usrTok)
 		switch status {
 		case auth.UserTokenRejected:
 			fmt.Println("Not authenticated (session expired or revoked — run 'vibez auth login').")

@@ -36,6 +36,12 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+var (
+	audioPathOS         = runtime.GOOS
+	cleanAudioPath      = filepath.Clean
+	verifyOpenRegularFn = verifyOpenRegularAudio
+)
+
 // VerifyRegularAudioPath validates a local track path before passing it to an
 // OS audio decoder or GStreamer URI handler. It rejects empty paths, embedded
 // NUL bytes, relative paths, Windows UNC/device namespaces, symlinks, and any
@@ -44,14 +50,14 @@ func VerifyRegularAudioPath(rawPath string) (string, error) {
 	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
 		return "", fmt.Errorf("local player: invalid audio path")
 	}
-	if runtime.GOOS == "windows" && !isSafeAudioPathForOS(rawPath, "windows") {
+	if audioPathOS == "windows" && !isSafeAudioPathForOS(rawPath, "windows") {
 		return "", fmt.Errorf("local player: unsafe or non-drive audio path")
 	}
 	if !filepath.IsAbs(rawPath) {
 		return "", fmt.Errorf("local player: track path must be absolute")
 	}
-	cleaned := filepath.Clean(rawPath)
-	if !isSafeAudioPathForOS(cleaned, runtime.GOOS) {
+	cleaned := cleanAudioPath(rawPath)
+	if !isSafeAudioPathForOS(cleaned, audioPathOS) {
 		return "", fmt.Errorf("local player: invalid normalized audio path")
 	}
 	info, err := os.Lstat(cleaned) //nolint:gosec // G703: cleaned validated via isSafeAudioPathForOS
@@ -61,7 +67,7 @@ func VerifyRegularAudioPath(rawPath string) (string, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("local player: track path must be a non-symlink regular file")
 	}
-	if err := verifyOpenRegularAudio(cleaned, info); err != nil {
+	if err := verifyOpenRegularFn(cleaned, info); err != nil {
 		return "", err
 	}
 	return cleaned, nil

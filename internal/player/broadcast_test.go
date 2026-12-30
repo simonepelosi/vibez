@@ -346,6 +346,98 @@ func TestBroadcastConcurrentSendUnsubscribeAndTrackIsolation(t *testing.T) {
 	wg.Wait()
 }
 
+func TestBroadcastEdgePaths(t *testing.T) {
+	// More than 8 subscribers triggers the heap-cloned subscriber slice path.
+	var b Broadcast
+	var chans []<-chan State
+	for range 10 {
+		chans = append(chans, b.Subscribe())
+	}
+	b.Send(State{Bitrate: 128})
+	for i, ch := range chans {
+		s := <-ch
+		if s.Bitrate != 128 {
+			t.Fatalf("sub %d got bitrate %d, want 128", i, s.Bitrate)
+		}
+	}
+	b.Close()
+	for _, ch := range chans {
+		drainUntilClosed(t, ch)
+	}
+
+	// push after done is closed returns immediately.
+	subClosed := &subscriber{
+		ch:   make(chan State, 1),
+		wake: make(chan struct{}, 1),
+		done: make(chan struct{}),
+	}
+	close(subClosed.done)
+	subClosed.push(State{Bitrate: 1})
+	if len(subClosed.queue) != 0 {
+		t.Fatalf("push after close queued %d items, want 0", len(subClosed.queue))
+	}
+
+	// deliver exits immediately when done is closed before sending a queued item.
+	subPreClosed := &subscriber{
+		ch:    make(chan State, 1),
+		wake:  make(chan struct{}, 1),
+		done:  make(chan struct{}),
+		queue: []State{{Bitrate: 42}},
+	}
+	subPreClosed.wake <- struct{}{}
+	// Run deliver while done is open, wait until it blocks on full ch, then close done.
+	subBlocked := &subscriber{
+		ch:    make(chan State),
+		wake:  make(chan struct{}, 1),
+		done:  make(chan struct{}),
+		queue: []State{{Bitrate: 7}},
+	}
+	subBlocked.wake <- struct{}{}
+	exited := make(chan struct{})
+	go func() {
+		subBlocked.deliver()
+		close(exited)
+	}()
+	// Give deliver a chance to pop and enter the blocking send select.
+	deadline := time.Now().Add(time.Second)
+	for {
+		subBlocked.mu.Lock()
+		empty := len(subBlocked.queue) == 0
+		subBlocked.mu.Unlock()
+		if empty || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(subBlocked.done)
+	<-exited
+
+	// Cover pre-send done check in deliver: pre-close done and have wake ready.
+	// Since select between wake and done is pseudo-random, loop a few times until
+	// the wake arm picks up the queued item and hits the pre-send done check.
+	for range 64 {
+		sub := &subscriber{
+			ch:    make(chan State, 1),
+			wake:  make(chan struct{}, 1),
+			done:  make(chan struct{}),
+			queue: []State{{Bitrate: 99}},
+		}
+		sub.wake <- struct{}{}
+		close(sub.done)
+		sub.deliver()
+	}
+}
+
+func TestDefaultEQBands(t *testing.T) {
+	bands := DefaultEQBands()
+	if len(bands) != 10 {
+		t.Fatalf("len(DefaultEQBands()) = %d, want 10", len(bands))
+	}
+	if bands[0].Frequency != 32 || bands[9].Frequency != 16000 || bands[0].Q != 1.46 || bands[0].Gain != 0 {
+		t.Fatalf("unexpected DefaultEQBands: %+v", bands)
+	}
+}
+
 func BenchmarkBroadcastSend(b *testing.B) {
 	var bc Broadcast
 	defer bc.Close()

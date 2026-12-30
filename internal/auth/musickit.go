@@ -34,7 +34,16 @@ const stateHeader = "X-Vibez-State"
 const maxCallbackBody = 64 << 10
 
 // openBrowser opens the login URL; a variable so tests can capture the URL.
-var openBrowser = openurl.Open
+var (
+	openBrowser   = openurl.Open
+	loginTimeout  = 5 * time.Minute
+	fallbackDelay = 4 * time.Second
+	saveConfig    = func(cfg *config.Config, path string) error { return cfg.Save(path) }
+	listenTCP     = func(ctx context.Context, network, addr string) (net.Listener, error) {
+		var lc net.ListenConfig
+		return lc.Listen(ctx, network, addr)
+	}
+)
 
 type callbackPayload struct {
 	UserToken string `json:"user_token"`
@@ -117,12 +126,12 @@ To get one:
 
 	_ = openBrowser(loginURL) // intentional best-effort browser open
 
-	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, loginTimeout)
 	defer cancel()
 
 	// Print the fallback URL after a short delay only if Login is still waiting
 	// so fast logins neither leak a goroutine nor emit messages after completion.
-	fallbackTimer := time.NewTimer(4 * time.Second)
+	fallbackTimer := time.NewTimer(fallbackDelay)
 	defer fallbackTimer.Stop()
 	go func() {
 		select {
@@ -145,12 +154,12 @@ To get one:
 			return ErrLoginCancelled
 		}
 		cfg.SetUserToken(token)
-		if err := cfg.Save(""); err != nil {
+		if err := saveConfig(cfg, ""); err != nil {
 			return fmt.Errorf("saving config: %w", err)
 		}
 		if parentCtx.Err() != nil {
 			cfg.SetUserToken("")
-			_ = cfg.Save("")
+			_ = saveConfig(cfg, "")
 			return ErrLoginCancelled
 		}
 		logf("Apple Music connected successfully!")
@@ -173,7 +182,7 @@ To get one:
 // Logout clears saved tokens from config.
 func Logout(cfg *config.Config) error {
 	cfg.SetUserToken("")
-	if err := cfg.Save(""); err != nil {
+	if err := saveConfig(cfg, ""); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
 	fmt.Println("Logged out. Apple Music user token cleared.")
@@ -241,9 +250,8 @@ func tryBindLoopbackEphemeral() ([]net.Listener, int, error) {
 }
 
 func tryBindLoopbackPair(port int) ([]net.Listener, int, error) {
-	var lc net.ListenConfig
 	addr4 := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	ln4, err := lc.Listen(context.Background(), "tcp", addr4)
+	ln4, err := listenTCP(context.Background(), "tcp", addr4)
 	if err != nil {
 		return nil, 0, fmt.Errorf("starting auth server on %s: %w", addr4, err)
 	}
@@ -254,7 +262,7 @@ func tryBindLoopbackPair(port int) ([]net.Listener, int, error) {
 	}
 	boundPort := tcpAddr.Port
 	addr6 := net.JoinHostPort("::1", strconv.Itoa(boundPort))
-	ln6, err := lc.Listen(context.Background(), "tcp", addr6)
+	ln6, err := listenTCP(context.Background(), "tcp", addr6)
 	if err != nil {
 		if isIPv6Unavailable(err) {
 			return []net.Listener{ln4}, boundPort, nil

@@ -22,6 +22,16 @@ import (
 // ErrNone is returned by Load when no queue has been saved.
 var ErrNone = errors.New("no saved queue to restore")
 
+// Package-level seams for testing error paths.
+var (
+	jsonMarshal  = json.Marshal
+	osReadDir    = os.ReadDir
+	osCreateTemp = os.CreateTemp
+	osRename     = os.Rename
+	osReadFile   = os.ReadFile
+	osRemove     = os.Remove
+)
+
 // entry stores Container next to its track, whose JSON form leaves it out.
 type entry struct {
 	Track     provider.Track     `json:"track"`
@@ -41,7 +51,7 @@ func files(dir string) ([]string, error) {
 	if dir == "" {
 		return nil, nil
 	}
-	entries, err := os.ReadDir(dir) // sorted by name, so by time
+	entries, err := osReadDir(dir) // sorted by name, so by time
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("reading saved sessions: %w", err)
 	}
@@ -80,7 +90,7 @@ func Save(dir string, q player.QueueSnapshot) error {
 		t.LocalPath, t.LocalFormat = "", ""
 		f.Entries[i] = entry{Track: t, Container: t.Container}
 	}
-	data, err := json.Marshal(f)
+	data, err := jsonMarshal(f)
 	if err != nil {
 		return fmt.Errorf("encoding queue: %w", err)
 	}
@@ -92,7 +102,7 @@ func Save(dir string, q player.QueueSnapshot) error {
 		return err
 	}
 	// CreateTemp makes the file 0600, and the rename keeps that.
-	tmp, err := os.CreateTemp(dir, ".queue-*.tmp")
+	tmp, err := osCreateTemp(dir, ".queue-*.tmp")
 	if err != nil {
 		return fmt.Errorf("creating temp queue: %w", err)
 	}
@@ -104,7 +114,7 @@ func Save(dir string, q player.QueueSnapshot) error {
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return fmt.Errorf("writing queue: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, newName(time.Now()))); err != nil {
+	if err := osRename(tmp.Name(), filepath.Join(dir, newName(time.Now()))); err != nil {
 		return fmt.Errorf("saving queue: %w", err)
 	}
 	return removeAll(old)
@@ -119,7 +129,7 @@ func Load(dir string) (player.QueueSnapshot, error) {
 	if len(saved) == 0 {
 		return player.QueueSnapshot{}, ErrNone
 	}
-	data, err := os.ReadFile(saved[len(saved)-1])
+	data, err := osReadFile(saved[len(saved)-1])
 	if err != nil {
 		return player.QueueSnapshot{}, fmt.Errorf("reading saved queue: %w", err)
 	}
@@ -156,7 +166,7 @@ func Remove(dir string) error {
 func removeAll(paths []string) error {
 	var errs []error
 	for _, p := range paths {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := osRemove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("removing saved queue: %w", err))
 		}
 	}

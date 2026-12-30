@@ -96,9 +96,6 @@ func readBMFFBox(data []byte, off int) (typ string, hdrSize, boxEnd int, ok bool
 		hdrSize = 8
 		boxEnd = off + int(size32)
 	}
-	if off+hdrSize > boxEnd {
-		return "", 0, 0, false
-	}
 	return typ, hdrSize, boxEnd, true
 }
 
@@ -451,9 +448,6 @@ func parseSegmentSamples(segData []byte, sc *parseScratch) ([]EncryptedSample, i
 			}
 			subLen = int(subCount)
 			for range subCount {
-				if offset+6 > len(sencEntries) {
-					return nil, 0, fmt.Errorf("unexpected EOF in senc subsample entry")
-				}
 				clearBytes := binary.BigEndian.Uint16(sencEntries[offset : offset+2])
 				cipherBytes := binary.BigEndian.Uint32(sencEntries[offset+2 : offset+6])
 				offset += 6

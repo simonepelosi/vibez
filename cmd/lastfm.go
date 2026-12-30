@@ -3,6 +3,7 @@ package cmd
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/simone-vibes/vibez/internal/config"
@@ -10,6 +11,21 @@ import (
 	"github.com/simone-vibes/vibez/internal/openurl"
 	playerpkg "github.com/simone-vibes/vibez/internal/player"
 	"github.com/spf13/cobra"
+)
+
+type lastfmAuthClient interface {
+	GetToken() (string, error)
+	AuthorizeURL(token string) string
+	GetSession(token string) (string, error)
+}
+
+var (
+	openURL                 = openurl.Open
+	cmdStdin      io.Reader = os.Stdin
+	newLastfmAuth           = func(apiKey, apiSecret string) lastfmAuthClient {
+		return lastfm.NewClient(apiKey, apiSecret, "")
+	}
+	saveConfigFn = func(cfg *config.Config, path string) error { return cfg.Save(path) }
 )
 
 var lastfmCmd = &cobra.Command{
@@ -43,7 +59,7 @@ and add to your vibez config file:
   "lastfm_api_secret": "<your shared secret>"`)
 		}
 
-		client := lastfm.NewClient(cfg.LastfmAPIKey, cfg.LastfmAPISecret, "")
+		client := newLastfmAuth(cfg.LastfmAPIKey, cfg.LastfmAPISecret)
 
 		token, err := client.GetToken()
 		if err != nil {
@@ -52,11 +68,11 @@ and add to your vibez config file:
 
 		authURL := client.AuthorizeURL(token)
 		fmt.Println("Connecting to Last.fm…")
-		_ = openurl.Open(authURL) // best-effort browser open
+		_ = openURL(authURL) // best-effort browser open
 
 		fmt.Printf("\nIf your browser did not open, visit:\n  %s\n\n", authURL)
 		fmt.Print("Press Enter after you have granted access in your browser: ")
-		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		_, _ = bufio.NewReader(cmdStdin).ReadString('\n')
 
 		sessionKey, err := client.GetSession(token)
 		if err != nil {
@@ -64,7 +80,7 @@ and add to your vibez config file:
 		}
 
 		cfg.LastfmSessionKey = sessionKey
-		if err := cfg.Save(cfgFile); err != nil {
+		if err := saveConfigFn(cfg, cfgFile); err != nil {
 			return fmt.Errorf("saving config: %w", err)
 		}
 		fmt.Println("✓ Last.fm connected! Vibez will scrobble your plays automatically.")
@@ -81,7 +97,7 @@ var lastfmLogoutCmd = &cobra.Command{
 			return fmt.Errorf("loading config: %w", err)
 		}
 		cfg.LastfmSessionKey = ""
-		if err := cfg.Save(cfgFile); err != nil {
+		if err := saveConfigFn(cfg, cfgFile); err != nil {
 			return fmt.Errorf("saving config: %w", err)
 		}
 		fmt.Println("Last.fm disconnected. Scrobbling disabled.")

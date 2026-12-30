@@ -7,8 +7,14 @@ import (
 	"math"
 	"net"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
+)
+
+var (
+	linuxRawControl      = func(raw syscall.RawConn, fn func(uintptr)) error { return raw.Control(fn) }
+	linuxGetsockoptUcred = unix.GetsockoptUcred
 )
 
 func verifyPeerUID(conn net.Conn) error {
@@ -22,12 +28,12 @@ func verifyPeerUID(conn net.Conn) error {
 	}
 	var cred *unix.Ucred
 	var credErr error
-	if err := raw.Control(func(fd uintptr) {
+	if err := linuxRawControl(raw, func(fd uintptr) {
 		if fd > math.MaxInt {
 			credErr = fmt.Errorf("invalid socket fd")
 			return
 		}
-		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		cred, credErr = linuxGetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil {
 		return err
 	}
