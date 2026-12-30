@@ -31,6 +31,18 @@ type Handler struct {
 	OnQueueChanged func([]provider.Track)
 }
 
+// queueLoader is implemented by players that let a later queue change win over
+// a slow lookup that began before it.
+type queueLoader interface {
+	LoadQueue(load func() ([]provider.Track, error), c provider.Container) error
+}
+
+// nextInserter is implemented by players that look tracks up by ID and can
+// insert them after the current track in one step.
+type nextInserter interface {
+	InsertNext(ids []string) error
+}
+
 // Handle dispatches a single authenticated IPC request and returns a JSON-encodable result.
 func (h *Handler) Handle(ctx context.Context, method string, rawParams json.RawMessage) (any, error) {
 	if h == nil || h.Player == nil {
@@ -253,26 +265,7 @@ func (h *Handler) PlayTracks(ctx context.Context, params PlayTracksParams) (*Act
 			if h.Provider == nil {
 				return nil, errors.New("provider is not ready")
 			}
-			tracks, err := h.Provider.GetCatalogPlaylistTracks(ctx, playlistID)
-			if err != nil {
-				return nil, err
-			}
-			if len(tracks) == 0 {
-				return nil, fmt.Errorf("catalog playlist %s has no tracks", playlistID)
-			}
-			if startIdx >= len(tracks) {
-				return nil, fmt.Errorf("start_index %d out of range for playlist with %d track(s)", startIdx, len(tracks))
-			}
-			ids := make([]string, 0, len(tracks)-startIdx)
-			for _, t := range tracks[startIdx:] {
-				if pid := trackPlaybackID(t); pid != "" {
-					ids = append(ids, pid)
-				}
-			}
-			if len(ids) == 0 {
-				return nil, fmt.Errorf("catalog playlist %s has no playable tracks", playlistID)
-			}
-			if err := h.Player.SetQueue(ids); err != nil {
+			if err := h.playCatalogPlaylist(ctx, playlistID, startIdx); err != nil {
 				return nil, err
 			}
 		} else if err := h.Player.SetPlaylist(playlistID, startIdx); err != nil {
@@ -303,6 +296,44 @@ func (h *Handler) PlayTracks(ctx context.Context, params PlayTracksParams) (*Act
 	}, nil
 }
 
+// playCatalogPlaylist replaces the queue with a catalog playlist from startIdx.
+func (h *Handler) playCatalogPlaylist(ctx context.Context, playlistID string, startIdx int) error {
+	load := func() ([]provider.Track, error) {
+		tracks, err := h.Provider.GetCatalogPlaylistTracks(ctx, playlistID)
+		if err != nil {
+			return nil, err
+		}
+		if len(tracks) == 0 {
+			return nil, fmt.Errorf("catalog playlist %s has no tracks", playlistID)
+		}
+		if startIdx >= len(tracks) {
+			return nil, fmt.Errorf("start_index %d out of range for playlist with %d track(s)", startIdx, len(tracks))
+		}
+		playable := make([]provider.Track, 0, len(tracks)-startIdx)
+		for _, t := range tracks[startIdx:] {
+			if trackPlaybackID(t) != "" {
+				playable = append(playable, t)
+			}
+		}
+		if len(playable) == 0 {
+			return nil, fmt.Errorf("catalog playlist %s has no playable tracks", playlistID)
+		}
+		return playable, nil
+	}
+	if q, ok := h.Player.(queueLoader); ok {
+		return q.LoadQueue(load, provider.Container{})
+	}
+	tracks, err := load()
+	if err != nil {
+		return err
+	}
+	ids := make([]string, len(tracks))
+	for i, t := range tracks {
+		ids[i] = trackPlaybackID(t)
+	}
+	return h.Player.SetQueue(ids)
+}
+
 // QueueTracks appends tracks to the queue or inserts them immediately next.
 func (h *Handler) QueueTracks(ctx context.Context, params QueueTracksParams) (*ActionResult, error) {
 	ids, err := sanitizeTrackIDs(params.TrackIDs)
@@ -310,7 +341,11 @@ func (h *Handler) QueueTracks(ctx context.Context, params QueueTracksParams) (*A
 		return nil, err
 	}
 	if params.PlayNext {
-		if nq, ok := h.Player.(player.NextQueuer); ok {
+		if ni, ok := h.Player.(nextInserter); ok {
+			if err := ni.InsertNext(ids); err != nil {
+				return nil, err
+			}
+		} else if nq, ok := h.Player.(player.NextQueuer); ok {
 			if err := nq.PlayNext(ids); err != nil {
 				return nil, err
 			}
