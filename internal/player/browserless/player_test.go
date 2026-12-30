@@ -1983,3 +1983,46 @@ func TestDuplicateQueueEntriesKeepTheirContainers(t *testing.T) {
 		}
 	}
 }
+
+// The UI loop queues tracks it already has the details of, so that must not
+// wait on the network.
+func TestQueueTracksMakesNoRequests(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	prov := apple.New(&config.Config{AppleDeveloperToken: "dev", AppleUserToken: "usr", StoreFront: "us"})
+	prov.SetBaseURL(srv.URL)
+	p := &Player{sink: noopSink{}, provider: prov}
+	defer func() { _ = p.Close() }()
+
+	station := provider.Container{Kind: "station", ID: "ra.1"}
+	first := []provider.Track{{ID: "1", CatalogID: "1", Title: "One"}}
+	more := []provider.Track{{ID: "2", CatalogID: "2", Title: "Two"}, {ID: "3", CatalogID: "3", Title: "Three"}}
+	if err := p.SetQueueTracks(first, provider.Container{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AppendQueueTracks(more, station); err != nil {
+		t.Fatal(err)
+	}
+	p.bgWg.Wait()
+
+	if n := requests.Load(); n != 0 {
+		t.Errorf("queueing made %d requests, want none", n)
+	}
+	if s, _ := p.GetState(); s.Track == nil || s.Track.ID != "1" {
+		t.Errorf("playing %+v, want track 1", s.Track)
+	}
+	q := p.Queue()
+	if len(q) != 3 || q[1].Title != "Two" || q[2].Title != "Three" {
+		t.Fatalf("queue = %+v", q)
+	}
+	if q[0].Container != (provider.Container{}) || q[1].Container != station || q[2].Container != station {
+		t.Errorf("containers = %+v %+v %+v", q[0].Container, q[1].Container, q[2].Container)
+	}
+	if more[0].Container != (provider.Container{}) {
+		t.Error("the caller's tracks were modified")
+	}
+}

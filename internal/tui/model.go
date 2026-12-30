@@ -1451,7 +1451,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if isVibePrompt && (action == vibe.ActionPlayNow || playerIdle) {
 			if m.player != nil {
-				if err := m.player.SetQueue(ids); err != nil {
+				if err := setQueueTracks(m.player, tracks, ids, provider.Container{}); err != nil {
 					m.vibe.SetResult(0, err)
 					break
 				}
@@ -1477,7 +1477,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.player != nil {
-			if err := appendQueueFrom(m.player, ids, m.radioContainer(msg.radio)); err != nil {
+			if err := appendQueueTracks(m.player, tracks, ids, m.radioContainer(msg.radio)); err != nil {
 				if !msg.discovery && !msg.radio {
 					m.vibe.SetResult(0, err)
 				}
@@ -3003,6 +3003,37 @@ func appendQueueFrom(p player.Player, ids []string, c provider.Container) error 
 		return q.AppendQueueFrom(ids, c)
 	}
 	return p.AppendQueue(ids)
+}
+
+// Players that would otherwise look tracks up by ID over the network can take
+// the details we already have, so queueing never holds up the UI loop.
+type trackQueuer interface {
+	SetQueueTracks([]provider.Track, provider.Container) error
+	AppendQueueTracks([]provider.Track, provider.Container) error
+}
+
+func setQueueTracks(p player.Player, tracks []provider.Track, ids []string, c provider.Container) error {
+	if q, ok := p.(trackQueuer); ok {
+		return q.SetQueueTracks(withPlaybackIDs(tracks, ids), c)
+	}
+	return setQueueFrom(p, ids, c)
+}
+
+func appendQueueTracks(p player.Player, tracks []provider.Track, ids []string, c provider.Container) error {
+	if q, ok := p.(trackQueuer); ok {
+		return q.AppendQueueTracks(withPlaybackIDs(tracks, ids), c)
+	}
+	return appendQueueFrom(p, ids, c)
+}
+
+// withPlaybackIDs returns copies of tracks identified by the IDs they play by.
+// Library songs keep their library ID, which the player resolves on load.
+func withPlaybackIDs(tracks []provider.Track, ids []string) []provider.Track {
+	out := slices.Clone(tracks)
+	for i := range out {
+		out[i].ID, out[i].CatalogID = ids[i], ids[i]
+	}
+	return out
 }
 
 // radioContainer returns the station that radio refills come from, or a zero
