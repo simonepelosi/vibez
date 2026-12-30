@@ -81,6 +81,7 @@ type Player struct {
 	bcast              player.Broadcast
 	queue              []provider.Track
 	idx                int
+	queueGen           uint64 // bumped by each request to replace or clear the queue
 	playCtx            context.CancelFunc
 	playGen            uint64
 	loadTimeout        time.Duration // 0 uses defaultLoadTimeout (45s)
@@ -1741,7 +1742,37 @@ func (p *Player) SetQueueFrom(ids []string, c provider.Container) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	return p.SetQueueTracks(p.resolveTracksForIDs(ctx, ids), c)
+	return p.LoadQueue(func() ([]provider.Track, error) {
+		return p.resolveTracksForIDs(ctx, ids), nil
+	}, c)
+}
+
+// LoadQueue replaces the queue with the tracks load returns. If the queue is
+// replaced or cleared while load runs, that later change stands and LoadQueue
+// returns player.ErrQueueChanged.
+func (p *Player) LoadQueue(load func() ([]provider.Track, error), c provider.Container) error {
+	gen := p.claimQueue()
+	tracks, err := load()
+	if err != nil {
+		return err
+	}
+	return p.setQueueTracks(tracks, c, gen)
+}
+
+// claimQueue marks the start of a request to replace the queue. It supersedes
+// any request still looking up its tracks.
+func (p *Player) claimQueue() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.queueGen++
+	return p.queueGen
+}
+
+// currentQueueGen returns the latest claim, for requests that add to the queue.
+func (p *Player) currentQueueGen() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.queueGen
 }
 
 // SetQueueTracks is SetQueueFrom for tracks whose details the caller already
@@ -1750,12 +1781,20 @@ func (p *Player) SetQueueTracks(tracks []provider.Track, c provider.Container) e
 	if len(tracks) == 0 {
 		return nil
 	}
-	tracks = slices.Clone(tracks)
-	for i := range tracks {
-		tracks[i].Container = c
+	return p.setQueueTracks(tracks, c, p.claimQueue())
+}
+
+func (p *Player) setQueueTracks(tracks []provider.Track, c provider.Container, gen uint64) error {
+	if len(tracks) == 0 {
+		return nil
 	}
+	tracks = withContainer(tracks, c)
 
 	p.mu.Lock()
+	if p.queueGen != gen {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
 	p.queue = tracks
 	p.idx = 0
 	p.resetShuffleLocked()
@@ -1766,7 +1805,17 @@ func (p *Player) SetQueueTracks(tracks []provider.Track, c provider.Container) e
 	return nil
 }
 
+// withContainer returns copies of tracks that record c as their source.
+func withContainer(tracks []provider.Track, c provider.Container) []provider.Track {
+	tracks = slices.Clone(tracks)
+	for i := range tracks {
+		tracks[i].Container = c
+	}
+	return tracks
+}
+
 func (p *Player) SetPlaylist(playlistID string, startIdx int) error {
+	gen := p.claimQueue()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1782,6 +1831,10 @@ func (p *Player) SetPlaylist(playlistID string, startIdx int) error {
 	}
 
 	p.mu.Lock()
+	if p.queueGen != gen {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
 	if len(tracks) > 0 {
 		p.queue = tracks
 	}
@@ -1814,26 +1867,53 @@ func (p *Player) AppendQueueFrom(ids []string, c provider.Container) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	return p.AppendQueueTracks(p.resolveTracksForIDs(ctx, ids), c)
+	gen := p.currentQueueGen()
+	return p.addTracks(p.resolveTracksForIDs(ctx, ids), c, gen, false)
+}
+
+// InsertNext adds the given track IDs straight after the current track. The
+// place is worked out once the tracks have been looked up, so queue changes
+// made in the meantime can't throw it off.
+func (p *Player) InsertNext(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	gen := p.currentQueueGen()
+	return p.addTracks(p.resolveTracksForIDs(ctx, ids), provider.Container{}, gen, true)
 }
 
 // AppendQueueTracks is AppendQueueFrom for tracks whose details the caller
 // already has. It makes no network request, so it is safe to call from the UI
 // loop.
 func (p *Player) AppendQueueTracks(tracks []provider.Track, c provider.Container) error {
+	return p.addTracks(tracks, c, p.currentQueueGen(), false)
+}
+
+// addTracks adds tracks after the current one if next is set, or else at the
+// end, unless the queue has been replaced or cleared since gen was read. A
+// queue that is empty or has ended starts playing them.
+func (p *Player) addTracks(tracks []provider.Track, c provider.Container, gen uint64, next bool) error {
 	if len(tracks) == 0 {
 		return nil
 	}
-	tracks = slices.Clone(tracks)
-	for i := range tracks {
-		tracks[i].Container = c
-	}
+	tracks = withContainer(tracks, c)
 
 	p.mu.Lock()
+	if p.queueGen != gen {
+		p.mu.Unlock()
+		return player.ErrQueueChanged
+	}
 	wasEmpty := len(p.queue) == 0
 	wasEnded := p.ended && !p.state.Playing && !p.state.Loading
 	firstNewIdx := len(p.queue)
-	p.queue = append(p.queue, tracks...)
+	at := len(p.queue)
+	if next && !wasEmpty && !wasEnded {
+		at = min(p.idx+1, at)
+	}
+	p.queue = slices.Insert(p.queue, at, tracks...)
 	if wasEnded {
 		p.idx = firstNewIdx
 		p.ended = false
@@ -2008,6 +2088,7 @@ func (p *Player) ClearQueue() error {
 
 // clearQueueLocked empties the queue, cancels any load and stops the sink.
 func (p *Player) clearQueueLocked() {
+	p.queueGen++
 	p.playGen++
 	if p.playCtx != nil {
 		p.playCtx()

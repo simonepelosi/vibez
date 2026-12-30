@@ -96,6 +96,11 @@ type NextQueuer interface {
 	PlayNext(ids []string) error
 }
 
+// ErrQueueChanged is returned when the queue was replaced or cleared while the
+// tracks for an earlier request were still being looked up. That request is
+// dropped, so it can't undo the later one.
+var ErrQueueChanged = errors.New("the queue changed while the tracks were being looked up, so this request was dropped")
+
 // QueueSnapshot is a queue and the place reached in it.
 type QueueSnapshot struct {
 	Tracks      []provider.Track

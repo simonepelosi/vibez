@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -304,5 +305,16 @@ func TestQueueingFallsBackToIDsWithoutMatchingTracks(t *testing.T) {
 	}
 	if !slices.Equal(p.setQueueIDs, ids) || len(p.appendQueueIDs) != 1 || !slices.Equal(p.appendQueueIDs[0], ids) {
 		t.Errorf("queued %v then %v, want %v for both", p.setQueueIDs, p.appendQueueIDs, ids)
+	}
+}
+
+// A playlist dropped for a later choice isn't an error the listener needs to see.
+func TestPlayerCmd_IgnoresSupersededRequest(t *testing.T) {
+	m := &Model{player: &mockPlayer{}}
+	if msg := m.playerCmd(func(player.Player) error { return player.ErrQueueChanged })(); msg != nil {
+		t.Errorf("msg = %v, want nil", msg)
+	}
+	if msg := m.playerCmd(func(player.Player) error { return errors.New("boom") })(); msg == nil {
+		t.Error("other errors must still be reported")
 	}
 }
