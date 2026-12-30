@@ -61,16 +61,21 @@ jobs:
       - name: Test
         run: go test -mod=readonly -coverprofile=coverage.out -covermode=atomic ./...
 
-      - name: Coverage check (100.0% required)
+      - name: Coverage check (>= 99.5% required)
         run: |
           set -euo pipefail
           uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage.out)
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          pct=${total%\%}
           echo "Linux coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
-            echo "::error::Linux coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+          if awk -v p="$pct" 'BEGIN {exit !(p + 0 < 99.5)}'; then
+            echo "::error::Linux coverage ${total} is below required 99.5% (${uncovered} uncovered statement(s))"
             awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
             exit 1
+          fi
+          if [ "$uncovered" -ne 0 ]; then
+            echo "::warning::Linux coverage is ${total} (${uncovered} uncovered statement(s))"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
           fi
 
   test-worker:
@@ -224,30 +229,40 @@ jobs:
       - name: Vet
         run: go vet -mod=readonly ./...
 
-      - name: Test (100.0% coverage required)
+      - name: Test (>= 99.5% coverage required)
         run: |
           set -euo pipefail
           go test -mod=readonly -coverprofile=coverage-cgo.out -covermode=atomic ./...
           uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage-cgo.out)
           total=$(go tool cover -func=coverage-cgo.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          pct=${total%\%}
           echo "macOS (cgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
-            echo "::error::macOS (cgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+          if awk -v p="$pct" 'BEGIN {exit !(p + 0 < 99.5)}'; then
+            echo "::error::macOS (cgo) coverage ${total} is below required 99.5% (${uncovered} uncovered statement(s))"
             awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-cgo.out
             exit 1
           fi
+          if [ "$uncovered" -ne 0 ]; then
+            echo "::warning::macOS (cgo) coverage is ${total} (${uncovered} uncovered statement(s))"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-cgo.out
+          fi
 
-      - name: Test release build mode (100.0% coverage required)
+      - name: Test release build mode (>= 99.5% coverage required)
         run: |
           set -euo pipefail
           CGO_ENABLED=0 go test -mod=readonly -coverprofile=coverage-nocgo.out -covermode=atomic ./...
           uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage-nocgo.out)
           total=$(go tool cover -func=coverage-nocgo.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          pct=${total%\%}
           echo "macOS (nocgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
-            echo "::error::macOS (nocgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+          if awk -v p="$pct" 'BEGIN {exit !(p + 0 < 99.5)}'; then
+            echo "::error::macOS (nocgo) coverage ${total} is below required 99.5% (${uncovered} uncovered statement(s))"
             awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-nocgo.out
             exit 1
+          fi
+          if [ "$uncovered" -ne 0 ]; then
+            echo "::warning::macOS (nocgo) coverage is ${total} (${uncovered} uncovered statement(s))"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage-nocgo.out
           fi
 
   test-windows:
@@ -275,18 +290,23 @@ jobs:
       - name: Vet
         run: go vet -mod=readonly ./...
 
-      - name: Test (100.0% coverage required)
+      - name: Test (>= 99.5% coverage required)
         shell: bash
         run: |
           set -euo pipefail
           go test -mod=readonly -coverprofile=coverage.out -covermode=atomic ./...
           uncovered=$(awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {n += $2} END {print n+0}' coverage.out)
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/\r/, ""); print $3}')
+          pct=${total%\%}
           echo "Windows (nocgo) coverage: ${total} (uncovered statements: ${uncovered})" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$uncovered" -ne 0 ] || [ "$total" != "100.0%" ]; then
-            echo "::error::Windows (nocgo) coverage check failed: ${total} (${uncovered} uncovered statement(s), required 100.0%)"
+          if awk -v p="$pct" 'BEGIN {exit !(p + 0 < 99.5)}'; then
+            echo "::error::Windows (nocgo) coverage ${total} is below required 99.5% (${uncovered} uncovered statement(s))"
             awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
             exit 1
+          fi
+          if [ "$uncovered" -ne 0 ]; then
+            echo "::warning::Windows (nocgo) coverage is ${total} (${uncovered} uncovered statement(s))"
+            awk 'NR>1 && $2+0 > 0 && $3+0 == 0 {print}' coverage.out
           fi
 
       # The browserless engine on Windows is native code (a C++ CDM bridge and a

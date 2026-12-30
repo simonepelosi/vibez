@@ -830,4 +830,25 @@ func TestEngineFullCoverage(t *testing.T) {
 			return nil, errors.New("artist search err")
 		}},
 	}, 0, 1, 0, 1, false, newCandidatePool())
+
+	// Deterministic collectLastfmTags filtering: with fewer than 5 usable tracks,
+	// every shuffled item is inspected, so both SameArtist and IsDislikedArtist
+	// branches always run regardless of shuffle order.
+	tagCache := NewSessionCache()
+	tagCache.setLastfmTags(TrackKey("Seed", "Song"), []string{"rock"})
+	tagCache.setLastfmTagTracks("rock", []lastfm.SimilarTrack{
+		{Artist: "Seed", Title: "OwnTrack"},
+		{Artist: "Blocked", Title: "BlockedTrack"},
+		{Artist: "Other1", Title: "Good1"},
+		{Artist: "Other2", Title: "Good2"},
+	})
+	collectLastfmTags(t.Context(), Request{
+		Seed:            provider.Track{Artist: "Seed", Title: "Song"},
+		Cache:           tagCache,
+		Lastfm:          &lastfm.Client{},
+		DislikedArtists: map[string]bool{NormalizeArtist("Blocked"): true},
+		Provider: &covProvider{searchFn: func(_ context.Context, q string) (*provider.SearchResult, error) {
+			return &provider.SearchResult{Tracks: []provider.Track{{ID: "id-" + q, Artist: "Other1", Title: "Good1"}}}, nil
+		}},
+	}, 0, 1, false, newCandidatePool())
 }

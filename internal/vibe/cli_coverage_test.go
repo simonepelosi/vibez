@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -240,32 +241,44 @@ func TestCLIPlanner_Plan_AllErrorAndFallbackBranches(t *testing.T) {
 		t.Fatalf("Plan(omp.cmd) = %v, want unsafe character error", err)
 	}
 
-	// Multi-mode fake CLI script (POSIX shell on Unix, batch script on Windows).
+	// Multi-mode fake CLI binary (POSIX shell on Unix, tiny compiled .exe on Windows
+	// so it bypasses .cmd/.bat shell metacharacter restrictions on the system prompt).
 	binDir := t.TempDir()
 	var fakeLLM string
 	if runtime.GOOS == "windows" {
-		fakeLLM = filepath.Join(binDir, "llm.cmd")
-		winScript := "@echo off\r\n" +
-			"if \"%VIBE_FAKE_CLI_MODE%\"==\"stderr_json\" (\r\n" +
-			"  echo {\"action\":\"play_now\",\"explanation\":\"from stderr\",\"mood\":\"chill\",\"energy\":0.3,\"ordered\":false,\"seed_tracks\":[],\"search_queries\":[\"ambient\"]} 1>&2\r\n" +
-			"  echo {\"usage\":{\"input_tokens\":70,\"output_tokens\":30}} 1>&2\r\n" +
-			"  exit /b 0\r\n" +
-			")\r\n" +
-			"if \"%VIBE_FAKE_CLI_MODE%\"==\"bad_json_fail\" (\r\n" +
-			"  echo not-json\r\n" +
-			"  exit /b 1\r\n" +
-			")\r\n" +
-			"if \"%VIBE_FAKE_CLI_MODE%\"==\"bad_json_ok\" (\r\n" +
-			"  echo not-json\r\n" +
-			"  exit /b 0\r\n" +
-			")\r\n" +
-			"if \"%VIBE_FAKE_CLI_MODE%\"==\"empty_plan\" (\r\n" +
-			"  echo {}\r\n" +
-			"  exit /b 0\r\n" +
-			")\r\n" +
-			"echo {\"action\":\"play_now\",\"explanation\":\"ok\",\"mood\":\"chill\",\"energy\":0.3,\"ordered\":false,\"seed_tracks\":[],\"search_queries\":[\"lofi\"]}\r\n"
-		if err := os.WriteFile(fakeLLM, []byte(winScript), 0o600); err != nil {
+		fakeLLM = filepath.Join(binDir, "llm.exe")
+		srcDir := t.TempDir()
+		srcFile := filepath.Join(srcDir, "main.go")
+		src := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	switch os.Getenv("VIBE_FAKE_CLI_MODE") {
+	case "stderr_json":
+		fmt.Fprintln(os.Stderr, ` + "`" + `{"action":"play_now","explanation":"from stderr","mood":"chill","energy":0.3,"ordered":false,"seed_tracks":[],"search_queries":["ambient"]}` + "`" + `)
+		fmt.Fprintln(os.Stderr, ` + "`" + `{"usage":{"input_tokens":70,"output_tokens":30}}` + "`" + `)
+	case "bad_json_fail":
+		fmt.Println("not-json")
+		os.Exit(1)
+	case "bad_json_ok":
+		fmt.Println("not-json")
+	case "empty_plan":
+		fmt.Println("{}")
+	default:
+		fmt.Println(` + "`" + `{"action":"play_now","explanation":"ok","mood":"chill","energy":0.3,"ordered":false,"seed_tracks":[],"search_queries":["lofi"]}` + "`" + `)
+	}
+}
+`
+		if err := os.WriteFile(srcFile, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", fakeLLM, srcFile) //nolint:gosec // test helper build
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("build fake llm.exe: %v\n%s", err, out)
 		}
 	} else {
 		fakeLLM = filepath.Join(binDir, "llm")
